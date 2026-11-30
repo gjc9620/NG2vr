@@ -1,0 +1,118 @@
+diff --git a/plume_vulkan.cpp b/plume_vulkan.cpp
+index 0356223..b0ba836 100644
+--- a/plume_vulkan.cpp
++++ b/plume_vulkan.cpp
+@@ -4361,6 +4361,8 @@ namespace plume {
+         
+         std::vector<VkPhysicalDevice> physicalDevices(deviceCount);
+         vkEnumeratePhysicalDevices(renderInterface->instance, &deviceCount, physicalDevices.data());
++        auto select = renderInterface->requirements.selectPhysicalDevice;
++        VkPhysicalDevice selected = select ? select(renderInterface->instance) : VK_NULL_HANDLE;
+ 
+         uint32_t currentDeviceTypeScore = 0;
+         uint32_t deviceTypeScoreTable[] = {
+@@ -4372,6 +4374,9 @@ namespace plume {
+         };
+ 
+         for (uint32_t i = 0; i < deviceCount; i++) {
++            if (select && physicalDevices[i] != selected) {
++                continue;
++            }
+             VkPhysicalDeviceProperties deviceProperties;
+             vkGetPhysicalDeviceProperties(physicalDevices[i], &deviceProperties);
+ 
+@@ -4384,7 +4389,7 @@ namespace plume {
+             uint32_t deviceTypeScore = deviceTypeScoreTable[deviceTypeIndex];
+             bool preferDeviceTypeScore = (deviceTypeScore > currentDeviceTypeScore);
+             bool preferUserChoice = preferredDeviceName == deviceName;
+-            bool preferOption = preferDeviceTypeScore || preferUserChoice;
++            bool preferOption = select || preferDeviceTypeScore || preferUserChoice;
+             if (preferOption) {
+                 physicalDevice = physicalDevices[i];
+                 description.name = deviceName;
+@@ -4411,7 +4416,10 @@ namespace plume {
+         std::vector<VkExtensionProperties> availableExtensions(extensionCount);
+         vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extensionCount, availableExtensions.data());
+ 
+-        std::unordered_set<std::string> missingRequiredExtensions = RequiredDeviceExtensions;
++        auto requiredExtensions = RequiredDeviceExtensions;
++        const auto &extra = renderInterface->requirements.deviceExtensions;
++        requiredExtensions.insert(extra.begin(), extra.end());
++        auto missingRequiredExtensions = requiredExtensions;
+         std::unordered_set<std::string> supportedOptionalExtensions;
+ #   if DLSS_ENABLED
+         const std::unordered_set<std::string> dlssExtensions = DLSS::getRequiredDeviceExtensionsVulkan(this);
+@@ -4683,12 +4691,14 @@ namespace plume {
+         }
+ 
+         std::vector<const char *> enabledExtensions;
+-        for (const std::string &extension : RequiredDeviceExtensions) {
++        for (const std::string &extension : requiredExtensions) {
+             enabledExtensions.push_back(extension.c_str());
+         }
+ 
+         for (const std::string &extension : supportedOptionalExtensions) {
+-            enabledExtensions.push_back(extension.c_str());
++            if (!requiredExtensions.count(extension)) {
++                enabledExtensions.push_back(extension.c_str());
++            }
+         }
+ 
+         VkDeviceCreateInfo createInfo = {};
+@@ -5137,7 +5147,7 @@ namespace plume {
+ #if SDL_VULKAN_ENABLED
+     VulkanInterface::VulkanInterface(RenderWindow sdlWindow) {
+ #else
+-    VulkanInterface::VulkanInterface() {
++    VulkanInterface::VulkanInterface(VulkanRequirements requirements) : requirements(std::move(requirements)) {
+ #endif
+         VkResult res = volkInitialize();
+         if (res != VK_SUCCESS) {
+@@ -5170,6 +5180,7 @@ namespace plume {
+         vkEnumerateInstanceExtensionProperties(nullptr, &extensionCount, availableExtensions.data());
+ 
+         std::unordered_set<std::string> requiredExtensions = RequiredInstanceExtensions;
++        requiredExtensions.insert(this->requirements.instanceExtensions.begin(), this->requirements.instanceExtensions.end());
+         std::unordered_set<std::string> supportedOptionalExtensions;
+ #   if DLSS_ENABLED
+         const std::unordered_set<std::string> dlssExtensions = DLSS::getRequiredInstanceExtensionsVulkan();
+@@ -5224,7 +5235,9 @@ namespace plume {
+         }
+ 
+         for (const std::string &extension : supportedOptionalExtensions) {
+-            enabledExtensions.push_back(extension.c_str());
++            if (!requiredExtensions.count(extension)) {
++                enabledExtensions.push_back(extension.c_str());
++            }
+         }
+ 
+         createInfo.ppEnabledExtensionNames = enabledExtensions.data();
+diff --git a/plume_vulkan.h b/plume_vulkan.h
+index a971147..117da6a 100644
+--- a/plume_vulkan.h
++++ b/plume_vulkan.h
+@@ -502,7 +502,15 @@ namespace plume {
+         bool endCapture() override;
+     };
+ 
++    // External compositors can require additional extensions and a specific GPU.
++    struct VulkanRequirements {
++        std::vector<std::string> instanceExtensions;
++        std::vector<std::string> deviceExtensions;
++        VkPhysicalDevice (*selectPhysicalDevice)(VkInstance) = nullptr;
++    };
++
+     struct VulkanInterface : RenderInterface {
++        VulkanRequirements requirements;
+         VkInstance instance = VK_NULL_HANDLE;
+         VkApplicationInfo appInfo = {};
+         RenderInterfaceCapabilities capabilities;
+@@ -511,7 +519,7 @@ namespace plume {
+ #   if SDL_VULKAN_ENABLED
+         VulkanInterface(RenderWindow sdlWindow);
+ #   else
+-        VulkanInterface();
++        explicit VulkanInterface(VulkanRequirements requirements = {});
+ #   endif
+ 
+         ~VulkanInterface() override;

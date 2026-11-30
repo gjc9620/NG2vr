@@ -1,0 +1,16 @@
+__pycache__/
+ng2-vr-src/
+game_files/
+generated/default/
+out/
+userdata/
+NG2-VR/
+VR-settings.ini
+*.iso
+*.xex
+*.xexp
+*.exe
+*.dll
+*.delta
+*.zip
+*.log

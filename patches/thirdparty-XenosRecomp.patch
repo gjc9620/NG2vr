@@ -1,0 +1,111 @@
+diff --git a/XenosRecomp/shader_common.h b/XenosRecomp/shader_common.h
+index d953c86..349d0a6 100644
+--- a/XenosRecomp/shader_common.h
++++ b/XenosRecomp/shader_common.h
+@@ -4,6 +4,8 @@
+ #define SPEC_CONSTANT_R11G11B10_NORMAL  (1 << 0)
+ #define SPEC_CONSTANT_ALPHA_TEST        (1 << 1)
+ #define SPEC_CONSTANT_MEMEXPORT         (1 << 5)
++#define SPEC_CONSTANT_PROJECT_HUD       (1 << 6)
++#define SPEC_CONSTANT_CLIP_HUD          (1 << 7)
+ 
+ #ifdef UNLEASHED_RECOMP
+     #define SPEC_CONSTANT_BICUBIC_GI_FILTER (1 << 2)
+@@ -67,8 +69,11 @@ struct PushConstants
+ //     swap red/blue << 11
+ // 1720 NDC transform (float4): oPos.xy = oPos.xy * xy + zw * oPos.w; identity
+ //     with the hardware viewport transform, pixels to NDC without it
+-// 1736 alpha test function, 1740 resolution scale: host pixels per guest
+-//     pixel (the pixel shader position is in guest pixels)
++// 1736 alpha test function, 1740 host pixels per guest pixel in X
++// 1744 debug color (float4), 1760 host pixels per guest pixel in Y
++// 1764 guest 2D dimensions for non-integer render scales, packed w | (h << 16)
++//     for each of the 32 guest fetch slots
++// 1896 GPU address of seven 16-aligned float4 HUD projection and scissor rows
+ #define g_Booleans(i)              vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 640 + (i) * 4)
+ #define g_SwappedTexcoords         vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 672)
+ #define g_AlphaThreshold           vk::RawBufferLoad<float>(g_PushConstants.SharedConstants + 676)
+@@ -80,12 +85,34 @@ struct PushConstants
+ // NVIDIA, and then every vertex lands off screen)
+ #define g_NdcTransform             vk::RawBufferLoad<float4>(g_PushConstants.SharedConstants + 1720, 8)
+ #define g_AlphaFunc                vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 1736)
+-#define g_ResolutionScale          vk::RawBufferLoad<float>(g_PushConstants.SharedConstants + 1740)
++#define g_ResolutionScale          float2(vk::RawBufferLoad<float>(g_PushConstants.SharedConstants + 1740), \
++                                         vk::RawBufferLoad<float>(g_PushConstants.SharedConstants + 1760))
+ 
+ [[vk::constant_id(0)]] const uint g_SpecConstants = 0;
+ 
+ #define g_SpecConstants() g_SpecConstants
+ 
++float4 projectHud(float4 guestClip)
++{
++    uint64_t rows = vk::RawBufferLoad<uint64_t>(g_PushConstants.SharedConstants + 1896, 8);
++    float3 p = guestClip.xyw;
++    float x = dot(vk::RawBufferLoad<float4>(rows,      16).xyz, p);
++    float y = dot(vk::RawBufferLoad<float4>(rows + 16, 16).xyz, p);
++    float w = dot(vk::RawBufferLoad<float4>(rows + 32, 16).xyz, p);
++    float z = guestClip.w != 0.0 ? guestClip.z * (w / guestClip.w) : guestClip.z;
++    return float4(x, y, z, w);
++}
++
++bool outsideHudScissor(float2 pixel)
++{
++    uint64_t rows = vk::RawBufferLoad<uint64_t>(g_PushConstants.SharedConstants + 1896, 8);
++    float3 p = float3(pixel, 1.0);
++    float4 distances;
++    [unroll] for (uint i = 0; i < 4; ++i)
++        distances[i] = dot(vk::RawBufferLoad<float4>(rows + (3 + i) * 16, 16).xyz, p);
++    return any(distances < 0.0);
++}
++
+ #else
+ 
+ #define DEFINE_SHARED_CONSTANTS() \
+@@ -129,6 +156,15 @@ uint textureHeapIndex(uint resourceDescriptorIndex)
+ 
+ float2 getGuestTexture2DDimensions(uint resourceDescriptorIndex)
+ {
++#ifdef __spirv__
++    // Integer-scaled textures carry scale - 1. Eye-sized render targets use
++    // tags 16..47 to look up their unscaled guest width and height.
++    uint tag = resourceDescriptorIndex >> 20;
++    if (tag >= 16 && tag < 48) {
++        uint packedSize = vk::RawBufferLoad<uint>(g_PushConstants.SharedConstants + 1764 + (tag - 16) * 4);
++        return float2(packedSize & 0xFFFFu, packedSize >> 16);
++    }
++#endif
+     return float2(getTexture2DDimensions(g_Texture2DDescriptorHeap[textureHeapIndex(resourceDescriptorIndex)])) /
+         float((resourceDescriptorIndex >> 20) + 1);
+ }
+diff --git a/XenosRecomp/shader_recompiler.cpp b/XenosRecomp/shader_recompiler.cpp
+index 2564781..7be6167 100644
+--- a/XenosRecomp/shader_recompiler.cpp
++++ b/XenosRecomp/shader_recompiler.cpp
+@@ -1608,6 +1608,16 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
+ 
+     out += ")\n";
+     out += "{\n";
++    #ifndef UNLEASHED_RECOMP
++    if (isPixelShader)
++    {
++        specConstantsMask |= SPEC_CONSTANT_CLIP_HUD;
++        out += "#ifdef __spirv__\n";
++        out += "\tif (g_SpecConstants() & SPEC_CONSTANT_CLIP_HUD)\n";
++        out += "\t    if (outsideHudScissor(iPos.xy)) discard;\n";
++        out += "#endif\n";
++    }
++    #endif
+     if (!isPixelShader)
+     {
+         out += "#ifdef __spirv__\n";
+@@ -2220,6 +2230,10 @@ void ShaderRecompiler::recompile(const uint8_t* shaderData, const std::string_vi
+                     }
+                 #else
+                     out += "\toPos.xy = oPos.xy * g_NdcTransform.xy + g_NdcTransform.zw * oPos.w;\n";
++                    specConstantsMask |= SPEC_CONSTANT_PROJECT_HUD;
++                    out += "#ifdef __spirv__\n";
++                    out += "\tif (g_SpecConstants() & SPEC_CONSTANT_PROJECT_HUD) oPos = projectHud(oPos);\n";
++                    out += "#endif\n";
+                 #endif
+                 }
+ 

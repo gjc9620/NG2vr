@@ -1,0 +1,44 @@
+﻿NG2 VR — source kit for ng2recomp v0.7.1
+
+This ZIP is for developers. A player release contains a separate binary patch and launcher.
+
+Reconstruct a working tree in an x64 developer terminal with Git and Python 3.9+.
+Extract this ZIP to a folder called source-kit, then run from its parent directory:
+
+  git clone --branch v0.7.1 --depth 1 --recurse-submodules https://github.com/gamboozino/ng2recomp.git ng2-vr-src
+  python source-kit/source_kit.py apply ng2-vr-src
+
+Base ng2recomp commit: b6e92005e2a637920a675ee339d21f9ff69ee646.
+manifest.json lists the matching submodule revisions for the modified dependencies.
+Game-derived files are generated locally from your copy of the World game and Title Update 3.
+Follow ng2-vr-src/README.md, "Building from source", to populate game_files/default.xex
+and game_files/default.xexp. On Windows use the included packaging/windows/build-vr.ps1
+inside the patched tree. Its parameters accept the FFmpeg development distribution and
+the Windows OpenXR SDK root (include/openxr/openxr.h and x64/lib/openxr_loader.lib).
+Use an x64 VS developer environment with Clang, CMake, Ninja, the Windows SDK and Python.
+tests/stereo_optics.cpp exercises asymmetric projection, stereo disparity and head pose transforms.
+tests/stereo_size.cpp covers the OpenXR eye size calculation and decimal scale parsing.
+tests/hud_plane.cpp checks the head-relative HUD projection and clipping on canted displays.
+Build each as a standalone C++23 test with the same OpenXR SDK and Vulkan include paths as
+the game target, then run each executable.
+Run test_vr_settings.ps1 from the source kit with Windows PowerShell to check fresh installs,
+legacy configuration, menu width limits and invariant decimal parsing without game files.
+
+To package a completed build, run Make-Package.ps1 from this kit using Windows PowerShell:
+
+  .\Make-Package.ps1 -StockExe C:\Games\NG2\ng2-avx2.exe -VrExe C:\build\ng2.exe -RuntimeDir C:\build -XrSdk C:\OpenXR -SourceZip C:\dist\source.zip -XdeltaDir C:\xdelta -OutputZip C:\dist\NG2-VR.zip
+
+Obtain xdelta3-3.1.0-x86_64.exe from the official Windows x64 ZIP at
+https://github.com/jmacd/xdelta-gpl/releases/tag/v3.1.0 and save the matching source at
+https://codeload.github.com/jmacd/xdelta-gpl/tar.gz/refs/tags/v3.1.0 as xdelta-3.1.0-source.tar.gz.
+Put both in XdeltaDir. The packager verifies both files and includes them for offline deployment.
+The xdelta source archive contains its upstream copyright and license notices.
+
+Use the corresponding source ZIP for the exact binary being distributed. Set RuntimeDir to
+the staged runtime directory, including the build's SDL3.dll and rexruntime.dll. Hash-identical
+libraries use the stock release. Include the matching redistributable DLLs when the build
+requires newer versions. Use the source_kit.py pack action to regenerate a kit from a modified
+v0.7.1 source checkout alongside the packaging scripts.
+
+The root source changes use the game's GPL-3.0-or-later license. Plume and SDK changes retain
+their upstream licenses. Notices are in licenses/. The binary package adds the loader license.

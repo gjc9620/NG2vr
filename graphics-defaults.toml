@@ -1,0 +1,11 @@
+# VR output resolution is set in VR-settings.ini beside Play-VR.cmd.
+antialiasing = 8
+anisotropic_filtering = 5
+bloom = 2
+shadows = 1
+post_effects = true
+smooth_normal_maps = true
+smooth_hud = true
+hires_font = true
+async_pipelines = true
+frame_interpolation = 0

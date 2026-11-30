@@ -1,0 +1,71 @@
+{
+  "base": "b6e92005e2a637920a675ee339d21f9ff69ee646",
+  "patches": [
+    {
+      "repo": ".",
+      "base": "b6e92005e2a637920a675ee339d21f9ff69ee646",
+      "path": "patches/ng2.patch"
+    },
+    {
+      "repo": "thirdparty/XenosRecomp",
+      "base": "3c7d9730185711f841b5b362bbd553350b5fea39",
+      "path": "patches/thirdparty-XenosRecomp.patch"
+    },
+    {
+      "repo": "thirdparty/plume",
+      "base": "be3cb81090a39a59d93597919bf260fca5798cea",
+      "path": "patches/thirdparty-plume.patch"
+    },
+    {
+      "repo": "thirdparty/rexglue-sdk",
+      "base": "2b0b956df011db6956110a9b4dec9be55d38ae64",
+      "path": "patches/thirdparty-rexglue-sdk.patch"
+    }
+  ],
+  "additions": [
+    {
+      "path": "packaging/windows/build-vr.ps1",
+      "sha256": "0628b50b6c0c3cab5453485344e773eba0408f31dd26bcef7f62c63e89ef259d"
+    },
+    {
+      "path": "src/gpu/ng2_hud.h",
+      "sha256": "96b4ab67e94d2c1cb5c5baff37ecbc18001cdb78ac0575203e89eb1b852bf6e0"
+    },
+    {
+      "path": "src/gpu/ng2_stereo.h",
+      "sha256": "5bed8f49894686be74856d8e8c1f16ed16a5120b0d4a0f63dfce012482d1fced"
+    },
+    {
+      "path": "src/gpu/ng2_vulkan.h",
+      "sha256": "fa5fd95921d3fbc2c9a42a7cb397eeb164ce94279d75d742f606c4944dc8bb4a"
+    },
+    {
+      "path": "src/gpu/ng2_xr.cpp",
+      "sha256": "a50e14f084be4417e55fb0b9db1bf294167d543fff7f6f6c19f75149ccd185a6"
+    },
+    {
+      "path": "src/gpu/ng2_xr.h",
+      "sha256": "62a353f41cb3c0dcfb6abe794c2429cb84f1a98bb5d380cd5373148603da3362"
+    },
+    {
+      "path": "src/gpu/ng2_xr_size.h",
+      "sha256": "51b0545827003f2600a02cb1330c745ba62a4cc56170af7b07e59b88de3fb763"
+    },
+    {
+      "path": "src/gpu/shaders/vr_panel_vs.hlsl",
+      "sha256": "5070f4bbf5507c03e5440ab2ebe18d70305b179da9131b5bdd56bbe0d2bfab35"
+    },
+    {
+      "path": "tests/hud_plane.cpp",
+      "sha256": "8bc70ebf79fd2fd02a3c340c11e2754635e13879dadafc33883b88fb7f6ea07a"
+    },
+    {
+      "path": "tests/stereo_optics.cpp",
+      "sha256": "e1c32626b16643e7f19df1400d20847473434e096a5a8cd385f4d22a022ad74c"
+    },
+    {
+      "path": "tests/stereo_size.cpp",
+      "sha256": "874c8b340cb6c272a32bf6db0b90639e258971a38436a379d0adc357167e80c5"
+    }
+  ]
+}

@@ -1,0 +1,1881 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 979f148..d53611d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -159,6 +159,7 @@ else()
+     target_link_libraries(ng2_dump_image PRIVATE rex::runtime)
+ 
+     include(ExternalProject)
++    set(NG2_XENOS_TOOL "${CMAKE_CURRENT_BINARY_DIR}/xenos_recomp/XenosRecomp/XenosRecomp${CMAKE_EXECUTABLE_SUFFIX}")
+     ExternalProject_Add(xenos_recomp
+         SOURCE_DIR "${NG2_XENOS_RECOMP_DIR}"
+         BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/xenos_recomp"
+@@ -168,7 +169,7 @@ else()
+             -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
+             -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
+             -DXENOS_RECOMP_DXIL=OFF
+-        BUILD_BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/xenos_recomp/XenosRecomp/XenosRecomp"
++        BUILD_BYPRODUCTS "${NG2_XENOS_TOOL}"
+         INSTALL_COMMAND ""
+         BUILD_ALWAYS ON)
+ 
+@@ -179,12 +180,12 @@ else()
+         COMMAND ${CMAKE_COMMAND} -E make_directory "${NG2_SHADER_DIR}/input"
+         COMMAND ng2_dump_image "${NG2_GAME_DIR}" default.xex "${NG2_SHADER_DIR}/input/default.img"
+         COMMAND ${CMAKE_COMMAND} -E env ${NG2_XENOS_RECOMP_ENV}
+-            "${CMAKE_CURRENT_BINARY_DIR}/xenos_recomp/XenosRecomp/XenosRecomp"
++            "${NG2_XENOS_TOOL}"
+             "${NG2_SHADER_DIR}/input" "${NG2_SHADER_CACHE}"
+             "${NG2_XENOS_RECOMP_DIR}/XenosRecomp/shader_common.h"
+         DEPENDS ng2_dump_image xenos_recomp "${NG2_GAME_DIR}/default.xex"
+             "${NG2_GAME_DIR}/default.xexp"
+-            "${CMAKE_CURRENT_BINARY_DIR}/xenos_recomp/XenosRecomp/XenosRecomp"
++            "${NG2_XENOS_TOOL}"
+             "${NG2_XENOS_RECOMP_DIR}/XenosRecomp/shader_common.h"
+         COMMENT "Translating NG2 shaders with XenosRecomp"
+         VERBATIM)
+@@ -241,11 +242,26 @@ if(UNIX AND NOT APPLE)
+ endif()
+ target_link_libraries(ng2 PRIVATE plume)
+ 
++set(NG2_OPENXR_ROOT "" CACHE PATH "OpenXR SDK installation prefix")
++find_path(NG2_OPENXR_INCLUDE_DIR openxr/openxr.h HINTS "${NG2_OPENXR_ROOT}/include" REQUIRED)
++find_library(NG2_OPENXR_LOADER_LIBRARY NAMES openxr_loader
++    HINTS "${NG2_OPENXR_ROOT}/x64/lib" "${NG2_OPENXR_ROOT}/lib" REQUIRED)
++target_sources(ng2 PRIVATE src/gpu/ng2_xr.cpp)
++target_include_directories(ng2 PRIVATE "${NG2_OPENXR_INCLUDE_DIR}")
++target_link_libraries(ng2 PRIVATE "${NG2_OPENXR_LOADER_LIBRARY}")
++
+ # Internal shaders (present, copies), HLSL compiled to SPIR-V with the DXC
+ # that ships with XenosRecomp and embedded in the executable.
+ set(NG2_DXC_DIR "${NG2_XENOS_RECOMP_DIR}/thirdparty/dxc-bin")
++if(CMAKE_HOST_WIN32)
++    set(NG2_DXC_COMMAND "${NG2_DXC_DIR}/bin/x64/dxc.exe")
++else()
++    set(NG2_DXC_COMMAND ${CMAKE_COMMAND} -E env "LD_LIBRARY_PATH=${NG2_DXC_DIR}/lib/x64"
++        "${NG2_DXC_DIR}/bin/x64/dxc-linux")
++endif()
+ set(NG2_INTERNAL_SHADERS
+     "fullscreen_vs:vs_6_0"
++    "vr_panel_vs:vs_6_0"
+     "present_ps:ps_6_0"
+     "rect_list_gs:gs_6_0"
+     "copy_ps:ps_6_0"
+@@ -267,8 +283,7 @@ foreach(_entry ${NG2_INTERNAL_SHADERS})
+     add_custom_command(
+         OUTPUT "${_cpp}"
+         COMMAND ${CMAKE_COMMAND} -E make_directory "${NG2_SHADER_DIR}/internal"
+-        COMMAND ${CMAKE_COMMAND} -E env "LD_LIBRARY_PATH=${NG2_DXC_DIR}/lib/x64"
+-            "${NG2_DXC_DIR}/bin/x64/dxc-linux" -T ${_profile} -E main -spirv
++        COMMAND ${NG2_DXC_COMMAND} -T ${_profile} -E main -spirv
+             -fvk-use-dx-layout -HV 2021 -Qstrip_debug -Fo "${_spv}" "${_hlsl}"
+         COMMAND ${CMAKE_COMMAND} -DINPUT=${_spv} -DOUTPUT=${_cpp} -DNAME=g_${_name}
+             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_spirv.cmake"
+diff --git a/src/aspect.cpp b/src/aspect.cpp
+index bb72ad0..e3e35d3 100644
+--- a/src/aspect.cpp
++++ b/src/aspect.cpp
+@@ -94,8 +94,12 @@ constexpr uint32_t kPlaceholderDraw = 0x83705CE8;
+ 
+ std::unordered_map<uint32_t, int> g_itemBucket;  // render pass thread
+ int g_drawBucket = -1;
++thread_local bool g_fullScreenFill = false;
+ bool g_in2DPass = false;  // render thread: in the 2D pass (HUD, menus)
+ uint32_t g_drawItem = 0;
++uint32_t g_passMenuMask = 0;  // actual menu primitives in the current pass
++uint32_t g_passSequence = 0;
++std::atomic<uint64_t> g_latestMenuPass{0};  // sequence and mask published together
+ 
+ // Where a HUD item stays when the screen is wider (or taller): -1 at the
+ // left (top) edge, 1 at the right (bottom), 0 the centre. Decided by the
+@@ -168,10 +172,21 @@ void NotePoint(float x, float y) {
+   b.y0 = std::min(b.y0, y), b.y1 = std::max(b.y1, y);
+ }
+ 
++void NoteMenuPrimitive() {
++  if (g_drawBucket == 49 || g_drawBucket == 50) {
++    g_passMenuMask |= 1;  // Start inventory and equipment
++  } else if (g_drawBucket >= 70 && g_drawBucket <= 72) {
++    g_passMenuMask |= 2;  // Back list, manual and confirmations
++  } else if (g_drawBucket >= 80 && g_drawBucket <= 85) {
++    g_passMenuMask |= 4;  // frontend and settings; 20 and 86 also draw during play
++  }
++}
++
+ void NoteQuad(uint32_t vertices, uint32_t stride) {
+   if (g_drawBucket < 0) {
+     return;
+   }
++  if (!g_fullScreenFill) NoteMenuPrimitive();
+   if (BucketLog()) {
+     g_boxes[g_drawBucket].draws++;
+   }
+@@ -349,6 +364,26 @@ uint64_t Pair(float high, float low) {
+ 
+ namespace ng2::aspect {
+ 
++bool FullScreenFill() { return g_fullScreenFill; }
++
++uint32_t ConsumeMenuFrame() {
++  // A swap can reuse a completed guest frame (for example after a GPU trace).
++  // Keep its classification until the next 2D pass, including an explicitly
++  // menu-free pass. Bound reuse for transitions that stop drawing 2D entirely.
++  static thread_local uint32_t lastSequence = 0, repeatedSwaps = 0;
++  const uint64_t pass = g_latestMenuPass.load(std::memory_order_relaxed);
++  const uint32_t sequence = uint32_t(pass >> 32);
++  if (sequence != lastSequence) {
++    lastSequence = sequence;
++    repeatedSwaps = 0;
++  } else if (repeatedSwaps >= 3) {
++    return 0;
++  } else {
++    ++repeatedSwaps;
++  }
++  return uint32_t(pass);
++}
++
+ bool In2DPass() {
+   return g_in2DPass;
+ }
+@@ -594,6 +629,7 @@ REX_HOOK_RAW(sub_8368EFF8) {
+ REX_EXTERN(__imp__sub_8370DD70);
+ REX_HOOK_RAW(sub_8370DD70) {
+   Squeeze s = CurrentSqueeze();
++  NoteMenuPrimitive();
+   NotePoint(High(ctx.r10.u64), Low(ctx.r10.u64));
+   if (s.active()) {
+     Anchor a = ItemAnchor(High(ctx.r10.u64), Low(ctx.r10.u64));
+@@ -629,10 +665,13 @@ REX_HOOK_RAW(sub_83660FC8) {
+ REX_EXTERN(__imp__sub_8368E2E8);
+ REX_HOOK_RAW(sub_8368E2E8) {
+   ScanBuckets();
++  g_passMenuMask = 0;
+   g_in2DPass = true;
+   __imp__sub_8368E2E8(ctx, base);
+   g_in2DPass = false;
+   g_drawBucket = -1;
++  g_latestMenuPass.store((uint64_t(++g_passSequence) << 32) | g_passMenuMask,
++                         std::memory_order_relaxed);
+   LogBoxes();
+ }
+ 
+@@ -665,6 +704,19 @@ REX_HOOK_RAW(sub_8368E500) {
+   Squeeze s = CurrentSqueeze();
+   uint32_t vertices = ctx.r4.u32;
+   constexpr uint32_t kStride = 16, kCount = 4;
++  // The game uses this same path for screen fades and for the health bar.
++  // Keep a full-screen wash over the entire eye while the bar moves inward.
++  struct FillScope { bool previous; ~FillScope() { g_fullScreenFill = previous; } };
++  FillScope scope{g_fullScreenFill};
++  if (g_in2DPass && vertices) {
++    uint32_t corners = 0;
++    for (uint32_t i = 0; i < kCount; ++i) {
++      float x = LoadFloat(vertices + i * kStride), y = LoadFloat(vertices + i * kStride + 4);
++      if ((x <= 1 || x >= 1279) && (y <= 1 || y >= 719))
++        corners |= 1u << ((x >= 1279 ? 1 : 0) + (y >= 719 ? 2 : 0));
++    }
++    g_fullScreenFill = corners == 15;
++  }
+   if (vertices) {
+     NoteQuad(vertices, kStride);
+   }
+diff --git a/src/aspect.h b/src/aspect.h
+index 9e1d4ff..46b16c6 100644
+--- a/src/aspect.h
++++ b/src/aspect.h
+@@ -22,12 +22,17 @@ bool HudShown();
+ // A menu's 2D was drawn lately (its buckets: the title's, the in-game
+ // list): the mouse is the menus' (menu_mouse.cpp).
+ bool MenuShown();
++// Read at the guest swap before queueing. The most recent completed 2D pass
++// identifies 1 inventory, 2 pause/manual, 4 frontend/settings.
++uint32_t ConsumeMenuFrame();
+ // The in-game manual's pages are up (bucket 71; the pause list alone is 70
+ // and 72, the inventory 49 and 50).
+ bool ManualShown();
+ 
+ // A draw now is the 2D pass's (HUD, menus; render thread).
+ bool In2DPass();
++// An untextured screen-wide fade behind the HUD.
++bool FullScreenFill();
+ 
+ // How much 2D is squeezed along x and y (1: not), about the centre of the
+ // game's 1280x720 space, for the presenter to stretch back.
+diff --git a/src/gpu/interp.cpp b/src/gpu/interp.cpp
+index 6437f13..2d0c69b 100644
+--- a/src/gpu/interp.cpp
++++ b/src/gpu/interp.cpp
+@@ -141,7 +141,18 @@ InterpCapture g_interpCapture;
+ }  // namespace
+ 
+ // What the setting (or NG2_INTERP=1/0, which overrides it) asks for.
++bool VrMotionEnabled() {
++  static const bool enabled = [] {
++    const char* vr = std::getenv("NG2_VR");
++    const char* motion = std::getenv("NG2_VR_MOTION");
++    return vr && !std::strcmp(vr, "1") && motion && !std::strcmp(motion, "1") && UsesRenderThread();
++  }();
++  return enabled;
++}
++
+ bool InterpWanted() {
++  const char* vr = std::getenv("NG2_VR");
++  if (vr && std::strcmp(vr, "1") == 0) return false;
+   const char* v = std::getenv("NG2_INTERP");
+   if (v && v[0] ? v[0] != '1' : REXCVAR_GET(frame_interpolation) <= 0) {
+     return false;
+@@ -1977,10 +1988,13 @@ std::shared_ptr<InterpFrames> BuildInterpFrames(uint32_t slot, uint64_t frameCou
+   // refresh to show a picture in between its frames: none (two were made and
+   // presented each frame, three scenes drawn for the one shown), but for a
+   // slow screen's, a picture each refresh the game leaves out.
+-  const int64_t refresh = InterpRefreshNs();
++  // OpenXR schedules complete eye pairs. For its optional second display
++  // frame build one half-tick pose, independently of desktop present timing.
++  const bool stereoMotion = VrMotionEnabled();
++  const int64_t refresh = stereoMotion ? 0 : InterpRefreshNs();
+   const bool paced = refresh > 0 && refresh < 16'000'000;
+-  const bool slowNow = !paced && g.slow && span;
+-  uint32_t steps = kInterpSteps;
++  const bool slowNow = !stereoMotion && !paced && g.slow && span;
++  uint32_t steps = stereoMotion ? 1u : kInterpSteps;
+   int64_t slowSpacing = 0;
+   if (between && slowNow) {
+     // As many pictures as the usual rate gives in that time, or with the
+@@ -2205,6 +2219,7 @@ std::shared_ptr<InterpFrames> BuildInterpFrames(uint32_t slot, uint64_t frameCou
+       }
+     }
+     frames->phases.resize(steps);
++    if (stereoMotion) frames->stereoConstants.resize(g.current.size());
+     // What the matched draws' registers were the frame before, by register and
+     // value now: the camera, the view, the light (the same for every draw that
+     // reads them). A draw without a match (one of many alike: particles, a new
+@@ -2781,6 +2796,8 @@ std::shared_ptr<InterpFrames> BuildInterpFrames(uint32_t slot, uint64_t frameCou
+         // Up to the last register the shader reads (the registers ascend).
+         Upload upload = Allocate(d.registers.empty() ? 16 : (d.registers.back() + 1u) * 16u);
+         auto* out = reinterpret_cast<float*>(upload.data);
++        std::vector<uint32_t>* shadow = stereoMotion && d.stereo ? &frames->stereoConstants[i] : nullptr;
++        if (shadow) shadow->resize(d.registers.empty() ? 4 : (d.registers.back() + 1u) * 4u);
+         for (size_t r = 0; r < d.registers.size(); r++) {
+           const float* y = &d.constants[r * 4];
+           const float* x = borrowed[i][r] ? borrowed[i][r] : y;
+@@ -2799,6 +2816,8 @@ std::shared_ptr<InterpFrames> BuildInterpFrames(uint32_t slot, uint64_t frameCou
+             v[c] = snap ? y[c] : x[c] + (y[c] - x[c]) * t;
+           }
+           std::memcpy(out + d.registers[r] * 4, v, sizeof(v));  // (write-combined: written once)
++          if (stereoMotion && d.submitted && !snap && std::memcmp(v, y, sizeof(v))) frames->stereoMoved = true;
++          if (shadow) std::memcpy(shadow->data() + d.registers[r] * 4, v, sizeof(v));
+         }
+         phase[i][0] = upload.address;
+       }
+@@ -2841,6 +2860,7 @@ std::shared_ptr<InterpFrames> BuildInterpFrames(uint32_t slot, uint64_t frameCou
+     struct PaletteJob {
+       bool skip = true;  // (no pair, or still)
+       bool jumped = false, finite = true;
++      bool midpointMoved = false;
+       double moved = 0;
+       size_t rows = 0, worstRow = 0, farRows = 0;
+       size_t changed = 0;  // (rows that moved: the mean over them)
+@@ -2991,10 +3011,12 @@ std::shared_ptr<InterpFrames> BuildInterpFrames(uint32_t slot, uint64_t frameCou
+             v[c] = rex::byte_swap(std::bit_cast<uint32_t>(fx[c] + (fy[c] - fx[c]) * ts[k]));
+           }
+           std::memcpy(outs[k] + w, v, n * 4);
++          if (stereoMotion && std::memcmp(v, y + w, n * 4)) job.midpointMoved = true;
+         }
+       }
+     });
+     for (auto& job : jobs) {
++      frames->stereoMoved |= job.midpointMoved;
+       g.bonesSnapped += job.snapped;
+     }
+     g.bonesNs += SteadyNs() - mixedNs;
+diff --git a/src/gpu/interp.h b/src/gpu/interp.h
+index 3cb6ac0..db552ff 100644
+--- a/src/gpu/interp.h
++++ b/src/gpu/interp.h
+@@ -49,6 +49,7 @@ struct InterpDraw {
+   // the camera's space, must turn with the camera part of the way too.
+   std::vector<uint16_t> psRegisters;
+   std::vector<float> psConstants;
++  bool stereo = false;  // this draw needs per-eye camera transforms
+   bool ui = false;  // in the game's 2D pass (HUD, menus): drawn as it is now
+ };
+ struct InterpPalette {
+@@ -56,6 +57,10 @@ struct InterpPalette {
+   std::vector<uint32_t> words;  // as in guest memory (big-endian) at the frame's end
+ };
+ struct InterpFrames {
++  // Midpoint world-space VS constants for draws that also need eye projection.
++  // Keep a cached CPU copy to avoid reading write-combined Vulkan upload memory.
++  std::vector<std::vector<uint32_t>> stereoConstants;
++  bool stereoMoved = false;
+   std::vector<std::vector<std::array<uint64_t, 3>>> phases;  // push constants by draw
+   std::vector<std::vector<plume::RenderBufferReference>> copies;    // palette copies by palette
+   // A slow screen (the scene drawn 30 or 15 times a second: Game Over): the
+@@ -173,6 +178,7 @@ class WorkerPool {
+ extern WorkerPool& g_interpPool;
+ 
+ // interp.cpp
++bool VrMotionEnabled();
+ bool InterpWanted();   // what the setting (or NG2_INTERP) asks for
+ bool InterpEnabled();  // on for the frame being made (changed between frames only)
+ uint32_t InterpDivider();  // a picture each n-th refresh
+diff --git a/src/gpu/shaders/rect_list_gs.hlsl b/src/gpu/shaders/rect_list_gs.hlsl
+index 7734df1..864b5cb 100644
+--- a/src/gpu/shaders/rect_list_gs.hlsl
++++ b/src/gpu/shaders/rect_list_gs.hlsl
+@@ -41,6 +41,25 @@ Vertex Fourth(Vertex corner, Vertex a, Vertex b)
+     return v;
+ }
+ 
++// Complete the rectangle in its authored space. A canted eye can change
++// which projected diagonal appears longest, especially on a narrow gauge.
++[[vk::constant_id(0)]] const uint shaderFlags = 0;
++struct Push { uint64_t vsConstants, psConstants, sharedConstants; };
++[[vk::push_constant]] ConstantBuffer<Push> pc;
++Vertex ProjectHudCorner(Vertex v)
++{
++    if ((shaderFlags & 0x100u) != 0) {
++        uint64_t rows = vk::RawBufferLoad<uint64_t>(pc.sharedConstants + 1896, 8);
++        float3 p = float3(v.position.x, -v.position.y, v.position.w);
++        float x = dot(vk::RawBufferLoad<float4>(rows,16).xyz,p);
++        float y = dot(vk::RawBufferLoad<float4>(rows+16,16).xyz,p);
++        float w = dot(vk::RawBufferLoad<float4>(rows+32,16).xyz,p);
++        float z = p.z != 0 ? v.position.z * (w/p.z) : v.position.z;
++        v.position = float4(x,-y,z,w);
++    }
++    return v;
++}
++
+ [maxvertexcount(4)]
+ void main(triangle Vertex input[3], inout TriangleStream<Vertex> output)
+ {
+@@ -57,8 +76,8 @@ void main(triangle Vertex input[3], inout TriangleStream<Vertex> output)
+     uint a = (corner + 1) % 3;
+     uint b = (corner + 2) % 3;
+ 
+-    output.Append(input[a]);
+-    output.Append(input[corner]);
+-    output.Append(Fourth(input[corner], input[a], input[b]));
+-    output.Append(input[b]);
++    output.Append(ProjectHudCorner(input[a]));
++    output.Append(ProjectHudCorner(input[corner]));
++    output.Append(ProjectHudCorner(Fourth(input[corner], input[a], input[b])));
++    output.Append(ProjectHudCorner(input[b]));
+ }
+diff --git a/src/gpu/video.cpp b/src/gpu/video.cpp
+index f9bcc24..c03775b 100644
+--- a/src/gpu/video.cpp
++++ b/src/gpu/video.cpp
+@@ -19,6 +19,7 @@
+ 
+ #include <atomic>
+ #include <bit>
++#include <charconv>
+ #include <chrono>
+ #include <cmath>
+ #include <condition_variable>
+@@ -83,9 +84,16 @@
+ #include "guest.h"
+ #include "interp.h"
+ #include "menu_label.h"
++#include "ng2_vulkan.h"
++#include "ng2_xr.h"
++#include "ng2_stereo.h"
++#include "ng2_hud.h"
++#include <bit>
+ #include "shader_cache.h"
+ 
+ 
++extern const uint8_t g_vr_panel_vs[];
++extern const size_t g_vr_panel_vs_size;
+ extern const uint8_t g_fullscreen_vs[];
+ extern const size_t g_fullscreen_vs_size;
+ extern const uint8_t g_present_ps[];
+@@ -212,6 +220,25 @@ uint32_t g_menuLabelBase = 0;
+ uint32_t g_menuAtlasPalette = 0;
+ uint64_t g_menuAtlasPaletteFrame = ~0ull;
+ 
++// Ratios are independent because an OpenXR view can have a different aspect
++// ratio from either Xbox framebuffer. Convert boundaries consistently for
++// adjacent viewports, scissor rectangles, resolves and CPU readback.
++struct RasterScale {
++  float x = 1.0f, y = 1.0f;
++  bool operator==(const RasterScale&) const = default;
++
++  static int32_t edge(int64_t guest, float factor) {
++    double scaled = std::round(double(guest) * factor);
++    return int32_t(std::clamp(scaled, double(INT32_MIN), double(INT32_MAX)));
++  }
++
++  uint32_t descriptorTag() const {
++    if (x == y && x >= 1 && x <= 8 && x == float(uint32_t(x)))
++      return uint32_t(x) - 1;
++    return 16;  // The draw supplies exact guest dimensions for this slot.
++  }
++};
++
+ struct HostTexture {
+   std::unique_ptr<RenderTexture> texture;
+   RenderTextureLayout layout = RenderTextureLayout::UNKNOWN;
+@@ -222,8 +249,18 @@ struct HostTexture {
+   std::unique_ptr<RenderTextureView> view;  // for the texture heap
+   uint32_t descriptor = 0;                    // in the texture heap, 0 = none
+   bool float7e3 = false;  // a color target last bound as 2_10_10_10_FLOAT
+-  uint32_t scale = 1;     // host pixels per guest pixel (render targets, resolves)
++  RasterScale scale;      // host pixels per guest pixel (render targets, resolves)
++  uint32_t guestWidth = 0, guestHeight = 0;
+   bool prompts = false;   // the button atlas or its palette (prompts.cpp)
++
++  void setExtent(uint32_t w, uint32_t h, RasterScale raster) {
++    guestWidth = w, guestHeight = h, scale = raster;
++    width = uint32_t(std::max(1, RasterScale::edge(w, raster.x)));
++    height = uint32_t(std::max(1, RasterScale::edge(h, raster.y)));
++  }
++  uint32_t sampledDescriptor() const {
++    return descriptor | (scale.descriptorTag() << 20);
++  }
+ };
+ 
+ struct DescriptorAllocator {
+@@ -332,7 +369,8 @@ DescriptorAllocator g_descriptors;
+ 
+ std::unique_ptr<RenderShader> g_fullscreenShader;
+ std::unique_ptr<RenderShader> g_presentShader;
+-std::unique_ptr<RenderPipeline> g_presentPipeline;
++std::unique_ptr<RenderPipeline> g_presentPipeline, g_panelPipeline;
++std::unique_ptr<RenderShader> g_panelShader;
+ std::unique_ptr<RenderShader> g_rectListShader;
+ std::unique_ptr<RenderShader> g_copyShader;
+ std::unique_ptr<RenderShader> g_copy7e3Shader;
+@@ -1054,6 +1092,8 @@ struct GuestShader {
+   // Pixel shaders: the sampler slots of their normal maps (bit n = slot n),
+   // by the names in the container's constant table.
+   uint32_t normalMapSlots = 0;
++  // Named camera matrix registers in the Xbox shader constant table.
++  std::vector<uint16_t> cameraMatrices;
+ };
+ std::unordered_map<uint32_t, std::unique_ptr<GuestShader>> g_guestShaders;
+ std::unique_ptr<uint8_t[]> g_spirvCache;
+@@ -1085,6 +1125,13 @@ uint64_t g_frameCount = 0;
+ // many host pixels per guest pixel each way (render_scale, applied between
+ // frames by ApplyRenderScale).
+ uint32_t g_resolutionScale = 1;
++VkExtent2D g_vrRenderExtent{};
++uint32_t g_vrAuxiliaryScale = 1;
++
++uint32_t ConfiguredRasterScale() {
++  return g_vrRenderExtent.width ? g_vrAuxiliaryScale :
++      uint32_t(std::clamp(REXCVAR_GET(render_scale), 1, 8));
++}
+ // MSAA samples for the targets the game multisamples (antialiasing, applied
+ // with the render scale).
+ uint32_t g_antialiasing = 2;
+@@ -1502,7 +1549,7 @@ bool RenderThreadEnabled() {
+     const char* v = std::getenv("NG2_RENDER_THREAD");
+     return !(v && v[0] == '0');
+   }();
+-  return enabled;
++  return enabled || vr::Requested();
+ }
+ 
+ // The render thread's current command list (the frame's, from its begin).
+@@ -1614,6 +1661,106 @@ class OpArena {
+ // present with each draw's vertex constants part of the way from the last
+ // frame's, for pictures between the two (interp.cpp).
+ OpArena g_frameLogs[NUM_FRAMES];
++struct StereoDraw {
++  std::array<uint64_t,3> push;
++  uint8_t* constants;
++  uint32_t bytes;
++  size_t shadowOffset;
++  vr::Lens lens;
++  std::array<uint16_t, 4> matrices{};
++  uint8_t matrixCount = 0;
++  size_t tag = 0;
++};
++std::vector<StereoDraw> g_stereoDraws[NUM_FRAMES];
++// Shared constants, laid out as docs/shaders.md describes.
++struct SharedConstants {
++  uint32_t textureIndices[4][32];
++  uint32_t samplerIndices[32];
++  uint32_t booleans[8];
++  uint32_t swappedTexcoords;
++  float alphaThreshold;
++  float halfPixelOffset[2];
++  uint64_t guestMemoryBase;
++  uint32_t vertexFetch[96][2];
++  uint32_t vertexElements[16][4];
++  float ndcTransform[4];
++  uint32_t alphaFunc;  // RB_COLORCONTROL alpha_func
++  float resolutionScaleX;
++  float debugColor[4];  // NG2_DEBUG_HIGHLIGHT
++  float resolutionScaleY;
++  uint32_t guestDimensions[32];  // width | (height << 16) for resolved texture slots
++  uint64_t hudParams;
++};
++static_assert(offsetof(SharedConstants, samplerIndices) == 512);
++static_assert(offsetof(SharedConstants, booleans) == 640);
++static_assert(offsetof(SharedConstants, guestMemoryBase) == 688);
++static_assert(offsetof(SharedConstants, vertexFetch) == 696);
++static_assert(offsetof(SharedConstants, vertexElements) == 1464);
++static_assert(offsetof(SharedConstants, ndcTransform) == 1720);
++static_assert(offsetof(SharedConstants, alphaFunc) == 1736);
++static_assert(offsetof(SharedConstants, resolutionScaleX) == 1740);
++static_assert(offsetof(SharedConstants, debugColor) == 1744);
++static_assert(offsetof(SharedConstants, resolutionScaleY) == 1760);
++static_assert(offsetof(SharedConstants, guestDimensions) == 1764);
++static_assert(offsetof(SharedConstants, hudParams) == 1896);
++
++struct HudDraw {
++  vr::HudRegion region;
++  SharedConstants shared;  // CPU shadow; mapped upload memory can be write-combined.
++  Upload params;
++};
++std::vector<HudDraw> g_hudDraws[NUM_FRAMES];
++int32_t g_hudTag = -1;
++thread_local std::vector<uint64_t> g_hudReplayShared;
++// The optional draw-worker consumes calls after the guest has left its 2D pass.
++thread_local std::optional<bool> g_workerUiPass;
++thread_local bool g_workerFullScreenFill = false;
++bool InGuestUiPass() {
++  return g_workerUiPass ? *g_workerUiPass : ng2::aspect::In2DPass();
++}
++std::vector<uint32_t> g_stereoConstants[NUM_FRAMES];
++// At most two display frames per simulation tick, two eyes per display frame.
++// The last eye uses the game's own list, whose fence protects the entire slot.
++struct StereoSlot {
++  std::unique_ptr<RenderCommandList> replay[3];
++  std::unique_ptr<RenderQueryPool> timestamps;
++  unsigned timedLists = 0, timedPairs = 0;
++  std::unique_ptr<RenderTexture> color[2];
++  std::unique_ptr<RenderFramebuffer> output[2];
++};
++StereoSlot g_stereoSlots[NUM_FRAMES];
++std::atomic<int64_t> g_pairWorkNs{0};
++
++// Read only after the slot fence. Each interval spans one eye command list
++// on the GPU; time blocked in xrWaitFrame and the gap between submits are
++// deliberately outside these intervals.
++void ReadStereoTiming(uint32_t frame) {
++  auto& s=g_stereoSlots[frame];
++  if (s.timestamps && s.timedLists && s.timedPairs) {
++    s.timestamps->queryResults(s.timedLists*2);
++    const auto* t=s.timestamps->getResults();
++    uint64_t work=0;
++    for (unsigned i=0;i<s.timedLists;i++)
++      if (t[2*i+1]>=t[2*i]) work+=t[2*i+1]-t[2*i];
++    const auto sample=int64_t(work/s.timedPairs);
++    const auto last=g_pairWorkNs.load(std::memory_order_relaxed);
++    if (sample>0 && sample<500000000)
++      g_pairWorkNs.store(last ? (7*last+sample)/8 : sample, std::memory_order_relaxed);
++  }
++  s.timedPairs=s.timedLists=0;
++}
++void BeginStereoTiming(RenderCommandList* l,uint32_t frame,unsigned index) {
++  auto& s=g_stereoSlots[frame];
++  if (!s.timestamps) s.timestamps=g_device->createQueryPool(8);
++  if (!s.timestamps) return;
++  l->resetQueryPool(s.timestamps.get(),index*2,2);
++  l->writeTimestamp(s.timestamps.get(),index*2);
++  s.timedLists=std::max(s.timedLists,index+1);
++}
++void EndStereoTiming(RenderCommandList* l,uint32_t frame,unsigned index) {
++  auto& s=g_stereoSlots[frame];
++  if (s.timestamps) l->writeTimestamp(s.timestamps.get(),index*2+1);
++}
+ bool g_logOps = false;     // game thread: commands are being kept
+ int32_t g_drawTag = -1;    // game thread: the draw whose push constants come next
+ // Render thread: while a log runs again, each tagged draw's push constants.
+@@ -1634,15 +1781,19 @@ bool g_drawMemExport = false;
+ // state on once more (the effect sped up, and the next frame starting from a
+ // picture's state instead of the last frame's): it's saved before the
+ // pictures and put back after each one (SaveCarried, RestoreCarried).
+-std::unordered_map<HostTexture*, bool> g_carriedTouch;  // game thread: the frame's first use, true if read
++// A texture read but never overwritten has no history to restore. In VR a
++// single false positive here can copy a 5120x2880 surface before every eye.
++enum class HistoryUse { readOnly, writtenFirst, readThenWritten };
++std::unordered_map<HostTexture*, HistoryUse> g_carriedTouch;
+ void NoteCarriedRead(HostTexture* texture) {
+   if (g_logOps) {
+-    g_carriedTouch.emplace(texture, true);
++    g_carriedTouch.emplace(texture, HistoryUse::readOnly);
+   }
+ }
+ void NoteCarriedWrite(HostTexture* texture) {
+   if (g_logOps) {
+-    g_carriedTouch.emplace(texture, false);
++    auto [it, inserted] = g_carriedTouch.emplace(texture, HistoryUse::writtenFirst);
++    if (!inserted && it->second == HistoryUse::readOnly) it->second = HistoryUse::readThenWritten;
+   }
+ }
+ struct CarriedTexture {
+@@ -1652,14 +1803,16 @@ struct CarriedTexture {
+ // The frame's carried textures, and the touches forgotten for the next.
+ std::vector<CarriedTexture> TakeCarried() {
+   std::vector<CarriedTexture> carried;
+-  for (auto [texture, read] : g_carriedTouch) {
+-    if (read && texture->texture && texture->samples == RenderSampleCount::COUNT_1) {
++  for (auto [texture, use] : g_carriedTouch) {
++    bool save = use == HistoryUse::readThenWritten ||
++                (!vr::Requested() && use == HistoryUse::readOnly);
++    if (save && texture->texture && texture->samples == RenderSampleCount::COUNT_1) {
+       carried.push_back({texture, texture->layout});
+     }
+   }
+   g_carriedTouch.clear();
+   static size_t logged = ~size_t(0);
+-  if (carried.size() != logged) {
++  if (carried.size() != logged && (!vr::Requested() || g_frameCount % 300 == 0)) {
+     logged = carried.size();
+     std::string list;
+     for (auto& c : carried) {
+@@ -2004,11 +2157,23 @@ class QueuedCommandList final : public RenderCommandList {
+     std::array<uint8_t, PUSH_CONSTANT_SIZE> bytes{};
+     size = uint32_t(std::min<size_t>(size ? size : PUSH_CONSTANT_SIZE, bytes.size()));
+     std::memcpy(bytes.data(), data, size);
++    if (g_logOps && g_hudTag >= 0) {
++      const auto tag = size_t(g_hudTag);
++      g_frameLogs[g_frame].Push([=](RenderCommandList* l) {
++        auto push = bytes;
++        if (tag < g_hudReplayShared.size())
++          std::memcpy(push.data() + 16, &g_hudReplayShared[tag], sizeof(uint64_t));
++        l->setGraphicsPushConstants(range, push.data(), offset, size);
++      });
++      g_renderThread.Push(
++          [=](RenderCommandList* l) { l->setGraphicsPushConstants(range, bytes.data(), offset, size); });
++      return;
++    }
+     if (g_logOps && g_drawTag >= 0) {
+       // A draw's: its constants are replaced when the log runs again.
+       int32_t tag = g_drawTag;
+       g_frameLogs[g_frame].Push([=](RenderCommandList* l) {
+-        if (g_replayConstants && size_t(tag) < g_replayConstants->size()) {
++        if (g_replayConstants && size_t(tag) < g_replayConstants->size() && (*g_replayConstants)[tag][0]) {
+           l->setGraphicsPushConstants(range, (*g_replayConstants)[tag].data(), offset, size);
+         } else {
+           l->setGraphicsPushConstants(range, bytes.data(), offset, size);
+@@ -2656,6 +2821,9 @@ void ReclaimSlot(uint32_t slot) {
+   }
+   g_garbage[slot].clear();
+   g_frameLogs[slot].Clear();
++  g_stereoDraws[slot].clear();
++  g_hudDraws[slot].clear();
++  g_stereoConstants[slot].clear();
+ }
+ 
+ // The images a frame may hold at once (its pictures and its own) before any
+@@ -2721,14 +2889,16 @@ RenderCommandList* CommandList() {
+     }
+     WaitForFrame(g_frame);
+     ReadGpuTiming(g_frame);
++    if (vr::Requested()) ReadStereoTiming(g_frame);
+     g_boundFramebuffer = nullptr;
+     ReclaimSlot(g_frame);
+-    g_logOps = InterpEnabled();
++    g_logOps = InterpEnabled() || vr::Requested();
+     uint32_t frame = g_frame;
+     if (RenderThreadEnabled()) {
+       g_renderThread.Push([frame](RenderCommandList*) {
+         g_threadList = g_commandLists[frame].get();
+         g_threadList->begin();
++        if (vr::Requested()) BeginStereoTiming(g_threadList,frame,0);
+       });
+     } else {
+       g_commandLists[g_frame]->begin();
+@@ -2834,12 +3004,15 @@ HostTexture* GetSurface(uint32_t surface, bool depth) {
+       const char* v = std::getenv("NG2_SCALE_REFLECTION");
+       return !(v && *v == '0');
+     }();
+-    host->scale = key.width <= 320 && key.height <= 320 &&
+-                          !(scaleReflection && key.width == 256 && key.height == 128)
+-                      ? 1
+-                      : g_resolutionScale;
+-    host->width = key.width * host->scale;
+-    host->height = key.height * host->scale;
++    bool nativeSize = key.width <= 320 && key.height <= 320 &&
++                      !(scaleReflection && key.width == 256 && key.height == 128);
++    float factor = nativeSize ? 1.0f : float(g_resolutionScale);
++    RasterScale scale{factor, factor};
++    if (g_vrRenderExtent.width &&
++        ((key.width == 1120 && key.height == 584) || (key.width == 1280 && key.height == 720))) {
++      scale = {float(g_vrRenderExtent.width) / key.width, float(g_vrRenderExtent.height) / key.height};
++    }
++    host->setExtent(key.width, key.height, scale);
+     host->samples = SampleCount(key.msaa);
+     host->format = depth ? RenderFormat::D32_FLOAT_S8_UINT : ColorTargetFormat(guestFormat);
+     RenderTextureDesc desc = RenderTextureDesc::Texture2D(
+@@ -2852,7 +3025,7 @@ HostTexture* GetSurface(uint32_t surface, bool depth) {
+       // entry left: the render scale's rebuild walks them. Logged once per
+       // size and scale: each draw asks again.)
+       static std::set<uint64_t> failed;
+-      static uint32_t failedScale = 0;
++      static RasterScale failedScale{};
+       if (failedScale != host->scale) {
+         failed.clear(), failedScale = host->scale;
+       }
+@@ -2862,9 +3035,9 @@ HostTexture* GetSurface(uint32_t surface, bool depth) {
+       g_surfaces.erase(key);
+       return nullptr;
+     }
+-    REXLOG_INFO("video: {} target {}x{} edram {:#x} format {} msaa {} (scale {})",
++    REXLOG_INFO("video: {} target {}x{} edram {:#x} format {} msaa {} (host {}x{})",
+                 depth ? "depth" : "color", key.width, key.height, key.edramBase, guestFormat,
+-                key.msaa, host->scale);
++                key.msaa, host->width, host->height);
+     slot = std::move(host);
+   }
+   // 2_10_10_10_FLOAT and its 16_16_16_16 view hold 7e3 color (ResolveByDraw).
+@@ -2928,7 +3101,7 @@ uint64_t ResolvedKey(uint32_t address, const xenos::xe_gpu_texture_fetch_t& fetc
+ uint64_t ResolvedMemoryHash(uint32_t address, uint32_t size);
+ 
+ HostTexture* GetResolveDestination(uint32_t address, const xenos::xe_gpu_texture_fetch_t& fetch,
+-                                   uint32_t scale) {
++                                   RasterScale scale) {
+   RenderFormat format = ResolveTextureFormat(fetch.format);
+   if (format == RenderFormat::UNKNOWN) {
+     return nullptr;
+@@ -2941,9 +3114,7 @@ HostTexture* GetResolveDestination(uint32_t address, const xenos::xe_gpu_texture
+   }
+   if (!slot) {
+     auto host = std::make_unique<HostTexture>();
+-    host->scale = scale;
+-    host->width = width * scale;
+-    host->height = height * scale;
++    host->setExtent(width, height, scale);
+     host->format = format;
+     host->texture = g_device->createTexture(RenderTextureDesc::Texture2D(
+         host->width, host->height, 1, format, RenderTextureFlag::RENDER_TARGET));
+@@ -2951,7 +3122,7 @@ HostTexture* GetResolveDestination(uint32_t address, const xenos::xe_gpu_texture
+       // (once per size until the render scale changes: a failure each resolve
+       // would flood the log and retry the allocation thousands of times)
+       static std::set<uint64_t> failed;
+-      static uint32_t failedScale = 0;
++      static RasterScale failedScale{};
+       if (failedScale != scale) {
+         failed.clear(), failedScale = scale;
+       }
+@@ -3358,7 +3529,7 @@ void SyncGuestMemory(uint32_t address, uint32_t size, bool always = false, bool
+   if (g_prologueMode) {
+     // (a bone palette with interpolation: in the frame's commands, where the
+     // pictures between put their own in its place)
+-    inOrder = g_frameMemExport || ReadThisFrame(address, size) || (bones && InterpEnabled());
++    inOrder = g_frameMemExport || ReadThisFrame(address, size) || (bones && (InterpEnabled() || VrMotionEnabled()));
+     if (g_frameReadKeys.insert((uint64_t(address) << 32) | size).second) {
+       g_frameReads.push_back({address, size});
+     }
+@@ -3374,7 +3545,7 @@ void SyncGuestMemory(uint32_t address, uint32_t size, bool always = false, bool
+     if (range.lateFrame != g_frameCount) {
+       range.lateFrame = g_frameCount;
+       Upload upload = AllocateCopySource(size, 16);
+-      g_copyTag = bones && InterpEnabled() ? NoteInterpPalette(address, size) : -1;
++      g_copyTag = bones && (InterpEnabled() || VrMotionEnabled()) ? NoteInterpPalette(address, size) : -1;
+       RecordGuestMemoryCopy(address, upload, size, inOrder);
+       g_copyTag = -1;
+       g_frameRanges.push_back({address, size, &range, upload.data});
+@@ -4289,10 +4460,10 @@ uint32_t AdjustBloom(const xenos::xe_gpu_texture_fetch_t& fetch, uint32_t descri
+   commandList->setScissors(&scissor, 1);
+   commandList->drawInstanced(3, 1, 0, 0);
+   Transition(*dest, RenderTextureLayout::SHADER_READ);
+-  return dest->descriptor | ((dest->scale - 1) << 20);
++  return dest->sampledDescriptor();
+ }
+ 
+-uint32_t LookUpTexture(const xenos::xe_gpu_texture_fetch_t& fetch) {
++uint32_t LookUpTexture(const xenos::xe_gpu_texture_fetch_t& fetch, uint32_t& guestDimensions) {
+   bool oneD = fetch.dimension == xenos::DataDimension::k1D;
+   if (!oneD && fetch.dimension != xenos::DataDimension::k2DOrStacked) {
+     ReportUnsupportedTexture("3D or cube", fetch);
+@@ -4308,12 +4479,14 @@ uint32_t LookUpTexture(const xenos::xe_gpu_texture_fetch_t& fetch) {
+         it != g_resolvedTextures.end()) {
+       NoteCarriedRead(it->second.get());
+       Transition(*it->second, RenderTextureLayout::SHADER_READ);
+-      return it->second->descriptor | ((it->second->scale - 1) << 20);
++      guestDimensions = it->second->guestWidth | (it->second->guestHeight << 16);
++      return it->second->sampledDescriptor();
+     }
+     if (auto it = g_lastResolve.find(base); it != g_lastResolve.end()) {
+       NoteCarriedRead(it->second);
+       Transition(*it->second, RenderTextureLayout::SHADER_READ);
+-      return it->second->descriptor | ((it->second->scale - 1) << 20);
++      guestDimensions = it->second->guestWidth | (it->second->guestHeight << 16);
++      return it->second->sampledDescriptor();
+     }
+   }
+ 
+@@ -4412,7 +4585,11 @@ struct FetchKey {
+ struct FetchKeyHash {
+   size_t operator()(const FetchKey& key) const { return XXH3_64bits(key.dwords, sizeof(key.dwords)); }
+ };
+-std::unordered_map<FetchKey, uint32_t, FetchKeyHash> g_frameTextures;
++struct SampledTexture {
++  uint32_t descriptor = 0;
++  uint32_t guestDimensions = 0;
++};
++std::unordered_map<FetchKey, SampledTexture, FetchKeyHash> g_frameTextures;
+ // The memo's keys by base address, for a resolve's (each list is the frame's
+ // it's stamped with: older ones are empty).
+ struct FrameTextureKeys {
+@@ -4433,7 +4610,7 @@ void ForgetFrameTextures(uint32_t base) {
+   it->second.keys.clear();
+ }
+ 
+-uint32_t GetTexture(const xenos::xe_gpu_texture_fetch_t& fetch) {
++SampledTexture GetTexture(const xenos::xe_gpu_texture_fetch_t& fetch) {
+   StageTimer timer(Stage::kTexture);
+   if (g_frameTexturesFrame != g_frameCount) {
+     g_frameTexturesFrame = g_frameCount;
+@@ -4441,9 +4618,9 @@ uint32_t GetTexture(const xenos::xe_gpu_texture_fetch_t& fetch) {
+   }
+   FetchKey key;
+   std::memcpy(key.dwords, &fetch.dword_0, sizeof(key.dwords));
+-  auto [it, inserted] = g_frameTextures.try_emplace(key, 0u);
++  auto [it, inserted] = g_frameTextures.try_emplace(key);
+   if (inserted) {
+-    it->second = LookUpTexture(fetch);
++    it->second.descriptor = LookUpTexture(fetch, it->second.guestDimensions);
+     FrameTextureKeys& byBase = g_frameTexturesByBase[uint32_t(fetch.base_address) << 12];
+     if (byBase.frame != g_frameCount) {
+       byBase.frame = g_frameCount;
+@@ -4567,32 +4744,6 @@ uint32_t ElementFlags(uint32_t declType) {
+ // D3DRS_SCISSORTESTENABLE, and the rect (left, top, right, bottom).
+ constexpr uint32_t kScissorEnable = 11848, kScissorRect = 12668;
+ 
+-// Shared constants, laid out as docs/shaders.md describes.
+-struct SharedConstants {
+-  uint32_t textureIndices[4][32];
+-  uint32_t samplerIndices[32];
+-  uint32_t booleans[8];
+-  uint32_t swappedTexcoords;
+-  float alphaThreshold;
+-  float halfPixelOffset[2];
+-  uint64_t guestMemoryBase;
+-  uint32_t vertexFetch[96][2];
+-  uint32_t vertexElements[16][4];
+-  float ndcTransform[4];
+-  uint32_t alphaFunc;  // RB_COLORCONTROL alpha_func
+-  float resolutionScale;  // host pixels per guest pixel (g_resolutionScale)
+-  float debugColor[4];  // NG2_DEBUG_HIGHLIGHT
+-};
+-static_assert(offsetof(SharedConstants, samplerIndices) == 512);
+-static_assert(offsetof(SharedConstants, booleans) == 640);
+-static_assert(offsetof(SharedConstants, guestMemoryBase) == 688);
+-static_assert(offsetof(SharedConstants, vertexFetch) == 696);
+-static_assert(offsetof(SharedConstants, vertexElements) == 1464);
+-static_assert(offsetof(SharedConstants, ndcTransform) == 1720);
+-static_assert(offsetof(SharedConstants, alphaFunc) == 1736);
+-static_assert(offsetof(SharedConstants, resolutionScale) == 1740);
+-static_assert(offsetof(SharedConstants, debugColor) == 1744);
+-
+ // Pipeline state that varies per draw (hashed into the pipeline key).
+ // The depth bias of a draw (PA_SU_POLY_OFFSET_*) in Vulkan's terms, picked
+ // as Xenia does (draw_util::GetPreferredFacePolygonOffset): one bias for the
+@@ -4600,7 +4751,7 @@ static_assert(offsetof(SharedConstants, debugColor) == 1744);
+ // is in depth units, about 2^-24 each on the host's float buffer near 1; the
+ // scale is in 1/16 subpixels.
+ void PolygonOffset(uint32_t device, reg::PA_SU_SC_MODE_CNTL mode, uint32_t primitive,
+-                   uint32_t resolutionScale, float& constant, float& slope) {
++                   float resolutionScale, float& constant, float& slope) {
+   float scale = 0.0f, offset = 0.0f;
+   auto type = xenos::PrimitiveType(primitive);
+   bool polygonal = type != xenos::PrimitiveType::kPointList &&
+@@ -4641,7 +4792,7 @@ struct PipelineKey {
+   uint32_t depthControl;
+   uint32_t stencilMasks;
+   uint32_t cull;
+-  uint32_t alphaTest;
++  uint32_t shaderFlags;  // bit 0: alpha test (existing pipeline seeds), bits 6..8: HUD vertex, scissor, rectangle geometry
+   uint32_t alphaToCoverage;
+   float depthBias;  // host units (PolygonOffset)
+   float slopeDepthBias;
+@@ -4785,7 +4936,7 @@ std::unique_ptr<RenderPipeline> MakePipeline(const PipelineKey& key, RenderShade
+   }
+   desc.multisampling.sampleCount = RenderSampleCounts(key.samples);
+   desc.alphaToCoverageEnabled = key.alphaToCoverage != 0;
+-  RenderSpecConstant specConstant(0, key.alphaTest ? 0x2u : 0u);  // SPEC_CONSTANT_ALPHA_TEST
++  RenderSpecConstant specConstant(0, ((key.shaderFlags & 1u) << 1) | (key.shaderFlags & 0x1C0u));
+   desc.specConstants = &specConstant;
+   desc.specConstantsCount = 1;
+   static const bool statistics = std::getenv("NG2_PIPELINE_STATS") != nullptr;
+@@ -5094,6 +5245,7 @@ struct DrawRecord {
+   uint32_t drawCount = 0;
+   uint32_t startVertex = 0;
+   uint64_t vertexShader = 0, pixelShader = 0;  // hashes, for NG2_PROFILE=2
++  int32_t hudTag = -1;
+   int32_t interpIndex = -1;  // in g_interp.current (NG2_INTERP)
+ };
+ 
+@@ -5199,9 +5351,10 @@ void SubmitDraw(DrawRecord& record) {
+   commandList->setGraphicsDescriptorSet(g_textureDescriptorSet.get(), 2);
+   commandList->setGraphicsDescriptorSet(g_samplerDescriptorSet.get(), 3);
+   NoteInterpDraw(record.interpIndex, record.pushConstants);
+-  g_drawTag = record.interpIndex;
++  g_hudTag = record.hudTag;
++  g_drawTag = record.interpIndex; // also indexes the stereo constants during VR replay
+   commandList->setGraphicsPushConstants(0, record.pushConstants, 0, sizeof(record.pushConstants));
+-  g_drawTag = -1;
++  g_drawTag = g_hudTag = -1;
+   // Plume gives a pipeline one viewport per color target.
+   RenderViewport viewports[4];
+   RenderRect scissors[4];
+@@ -5467,7 +5620,8 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
+     for (uint32_t i = 0; i < 6; i++) {
+       dwords[i] = guest::Load32(device + 0x480 + slot * 24 + i * 4);
+     }
+-    uint32_t descriptor = GetTexture(fetch);
++    auto binding = GetTexture(fetch);
++    uint32_t descriptor = binding.descriptor;
+     if (slot == 0 && fetch.format == xenos::TextureFormat::k_8) {
+       indexBase = uint32_t(fetch.base_address) << 12;
+       indexWidth = fetch.size_2d.width + 1, indexHeight = fetch.size_2d.height + 1;
+@@ -5506,6 +5660,10 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
+                   uint32_t(fetch.mag_filter), uint32_t(fetch.mip_filter), descriptor);
+     }
+     if (descriptor) {
++      if ((descriptor >> 20) == 16) {
++        descriptor += slot << 20;
++        shared.guestDimensions[slot] = binding.guestDimensions;
++      }
+       shared.textureIndices[0][slot] = descriptor;  // 2D
+       shared.textureIndices[3][slot] = descriptor;  // 1D (sampled as Nx1 2D)
+       shared.samplerIndices[slot] =
+@@ -5586,7 +5744,7 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
+   // Which mesh this is (NG2_INTERP): its vertex and index data and range, the
+   // same a frame on whatever the camera did (0: inline data, not known).
+   uint64_t interpMesh = 0, interpMeshAlt = 0;
+-  if (!inlineData && InterpEnabled()) {
++  if (!inlineData && (InterpEnabled() || VrMotionEnabled())) {
+     interpMesh = (uint64_t(startVertex) << 32 | count) * 0x9E3779B97F4A7C15ull ^ startIndex;
+     if (indexed) {
+       if (uint32_t indexBuffer = guest::Load32(device + 0x308C)) {
+@@ -5626,8 +5784,9 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
+   float targetHeight = float(sizeSource->height);
+   // The guest's viewport is in guest pixels; the target has scale host
+   // pixels for each.
+-  float scale = float(sizeSource->scale);
+-  shared.resolutionScale = scale;
++  const RasterScale scale = sizeSource->scale;
++  shared.resolutionScaleX = scale.x;
++  shared.resolutionScaleY = scale.y;
+   // D3D's pixel centers (PA_SU_VTX_CNTL.pix_center 0) are at integer
+   // coordinates: shift everything by half a guest pixel, as Xenia does, or
+   // full-screen passes sample between texels and blurs drift.
+@@ -5639,10 +5798,10 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
+                         : 0.0f;
+   RenderViewport viewport(0.0f, 0.0f, targetWidth, targetHeight, 0.0f, 1.0f);
+   if (vte.vport_x_scale_ena) {
+-    float xScale = RegisterFloat(device, 0x210F) * scale;
+-    float xOffset = RegisterFloat(device, 0x2110) * scale;
+-    float yScale = RegisterFloat(device, 0x2111) * scale;
+-    float yOffset = RegisterFloat(device, 0x2112) * scale;
++    float xScale = RegisterFloat(device, 0x210F) * scale.x;
++    float xOffset = RegisterFloat(device, 0x2110) * scale.x;
++    float yScale = RegisterFloat(device, 0x2111) * scale.y;
++    float yOffset = RegisterFloat(device, 0x2112) * scale.y;
+     float zScale = RegisterFloat(device, 0x2113), zOffset = RegisterFloat(device, 0x2114);
+     viewport = RenderViewport(xOffset - std::fabs(xScale), yOffset - std::fabs(yScale),
+                               2.0f * std::fabs(xScale), 2.0f * std::fabs(yScale),
+@@ -5659,13 +5818,13 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
+     // Xenia's ndc_offset. A host pixel is 1/|scale| in NDC; y is negated by
+     // the shaders' -fvk-invert-y after this transform.
+     if (xScale != 0.0f && yScale != 0.0f) {
+-      shared.ndcTransform[2] = halfPixel * scale / std::fabs(xScale);
+-      shared.ndcTransform[3] = -halfPixel * scale / std::fabs(yScale);
++      shared.ndcTransform[2] = halfPixel * scale.x / std::fabs(xScale);
++      shared.ndcTransform[3] = -halfPixel * scale.y / std::fabs(yScale);
+     }
+   } else {
+     // Window coordinates (guest pixels): map them to NDC over the target.
+-    shared.ndcTransform[0] = 2.0f * scale / targetWidth;
+-    shared.ndcTransform[1] = -2.0f * scale / targetHeight;
++    shared.ndcTransform[0] = 2.0f * scale.x / targetWidth;
++    shared.ndcTransform[1] = -2.0f * scale.y / targetHeight;
+     shared.ndcTransform[2] = -1.0f + halfPixel * shared.ndcTransform[0];
+     shared.ndcTransform[3] = 1.0f + halfPixel * shared.ndcTransform[1];
+   }
+@@ -5702,7 +5861,7 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
+     copyConstants(psConstants.data, psSource, ps->entry->floatConstantMask, 224);
+   }
+   int32_t interpIndex = -1;
+-  if (InterpEnabled()) {
++  if (InterpEnabled() || VrMotionEnabled()) {
+     const HostTexture* shape = target ? target : depth;
+     uint64_t group = vs->entry->hash * 0x9E3779B97F4A7C15ull ^ (ps ? ps->entry->hash : 0) * 31 ^
+                      (uint64_t(shape->width) << 40) ^ (uint64_t(shape->height) << 16) ^
+@@ -5710,6 +5869,7 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
+     interpIndex = CaptureInterpDraw(group, vsSource, vs->entry->floatConstantMask, ps ? psSource : nullptr,
+                                     ps ? &ps->entry->floatConstantMask : nullptr);
+     InterpDraw& captured = InterpCaptured(interpIndex);
++    if (g_workerUiPass) captured.ui = *g_workerUiPass;
+     captured.boneAddress = interpBoneAddress;
+     captured.boneSize = interpBoneSize;
+     captured.mesh = interpMesh;
+@@ -5889,8 +6049,14 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
+   key.stencilMasks = Register(device, 0x210D);
+   key.cull = mode.value & 0x7;
+   key.clipDisabled = (Register(device, 0x2204) >> 16) & 1;  // PA_CL_CLIP_CNTL.clip_disable
+-  PolygonOffset(device, mode, primitive, sizeSource->scale, key.depthBias, key.slopeDepthBias);
+-  key.alphaTest = colorControl.alpha_test_enable;
++  PolygonOffset(device, mode, primitive, std::max(scale.x, scale.y), key.depthBias, key.slopeDepthBias);
++  bool hudDraw = vr::Requested() && InGuestUiPass() && !memExport && target && ps &&
++                 !(g_workerUiPass ? g_workerFullScreenFill : ng2::aspect::FullScreenFill()) &&
++                 ((target->guestWidth == 1280 && target->guestHeight == 720) ||
++                  (target->guestWidth == 1120 && target->guestHeight == 584));
++  key.shaderFlags = colorControl.alpha_test_enable;
++  if (hudDraw)
++    key.shaderFlags |= 0x80u | (rectList ? 0x100u : 0x40u);
+   key.alphaToCoverage = ps && colorControl.alpha_to_mask_enable;  // needs a fragment shader
+   // =all colors the skinned draws only (bones in fetch slot 94): other
+   // shaders include full-screen passes that would cover them.
+@@ -5908,7 +6074,8 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
+       }()) {
+     key.pixelShader = 0;  // the debug shader's pipelines
+     pixelShader = g_debugShader.get();
+-    DebugColor(vs->entry->hash, reinterpret_cast<SharedConstants*>(sharedUpload.data)->debugColor);
++    DebugColor(vs->entry->hash, shared.debugColor);
++    std::memcpy(reinterpret_cast<SharedConstants*>(sharedUpload.data)->debugColor, shared.debugColor, sizeof(shared.debugColor));
+   }
+   // NG2_DEBUG_SKIP=<vs hash prefix | ps:<ps hash prefix>>[:<count>],...: those draws aren't made (to
+   // find what a picture is made of); NG2_DEBUG_SKIP_BLINK=1: only 3 s of every 6.
+@@ -6034,18 +6201,81 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
+   // The game's scissor (D3D's SetScissorRect, while D3DRS_SCISSORTESTENABLE
+   // is set) in guest pixels: the HUD clips gauges with it.
+   if (guest::Load32(device + kScissorEnable)) {
+-    auto edge = [&](uint32_t offset, float limit) {
+-      float at = float(int32_t(guest::Load32(device + kScissorRect + offset))) * scale;
+-      return int32_t(std::clamp(at, 0.0f, limit));
++    auto edge = [&](uint32_t offset, float factor, float limit) {
++      int32_t at = RasterScale::edge(guest::LoadS32(device + kScissorRect + offset), factor);
++      return std::clamp(at, 0, int32_t(limit));
+     };
+-    int32_t left = edge(0, targetWidth), top = edge(4, targetHeight);
++    int32_t left = edge(0, scale.x, targetWidth), top = edge(4, scale.y, targetHeight);
+     // An inverted rect clips everything, as an empty one.
+-    record.scissor = RenderRect(left, top, std::max(left, edge(8, targetWidth)),
+-                                std::max(top, edge(12, targetHeight)));
++    record.scissor = RenderRect(left, top, std::max(left, edge(8, scale.x, targetWidth)),
++                                std::max(top, edge(12, scale.y, targetHeight)));
+   }
+   record.pushConstants[0] = vsConstants.address;
+   record.pushConstants[1] = psConstants.address;
+   record.pushConstants[2] = sharedUpload.address;
++  if (hudDraw) {
++    auto& clip = record.scissor;
++    vr::HudRegion region{targetWidth, targetHeight, viewport.x, viewport.y, viewport.width,
++                         viewport.height, clip.left, clip.top, clip.right, clip.bottom};
++    auto params = Allocate(sizeof(vr::HudParams), 16);
++    const auto original = vr::MapHudRegion({}, region);
++    std::memcpy(params.data, &original, sizeof(original));
++    reinterpret_cast<SharedConstants*>(sharedUpload.data)->hudParams = params.address;
++    record.hudTag = int32_t(g_hudDraws[g_frame].size());
++    g_hudDraws[g_frame].push_back({region, shared, params});
++    // The eye projection moves the authored clip boundaries with the text.
++    record.viewport = RenderViewport(0, 0, targetWidth, targetHeight, viewport.minDepth, viewport.maxDepth);
++    record.scissor = RenderRect(0, 0, int32_t(targetWidth), int32_t(targetHeight));
++  }
++  if (vr::Requested() && !memExport && !InGuestUiPass() && !vs->cameraMatrices.empty()) {
++    // TU3 SetTransform stores the active projection in its second 64-byte slot.
++    // Use the actual per-pass optics; the square shadow maps and orthographic
++    // HUD/fullscreen shaders retain their original transforms.
++    constexpr uint32_t proj = 0x859F1360 + 64;
++    float wSign = guest::LoadFloat(proj + 44);
++    float px = guest::LoadFloat(proj), py = guest::LoadFloat(proj + 20);
++    if (std::abs(std::abs(wSign)-1.0f) < 0.01f && px > 0.01f && py > 0.01f) {
++      StereoDraw draw{{record.pushConstants[0], record.pushConstants[1], record.pushConstants[2]},
++                      vsConstants.data, 0, 0,
++                      {px, py, guest::LoadFloat(proj+32)/wSign,
++                       guest::LoadFloat(proj+36)/wSign, guest::LoadFloat(proj+40)/wSign}, {}};
++
++      for (uint16_t reg:vs->cameraMatrices) {
++        auto val=[&](unsigned row) {
++          return std::bit_cast<float>(rex::byte_swap(vsSource[(reg+row)*4+3]));
++        };
++        // Perspective requires clip W to vary with vertex position.
++        if (draw.matrixCount < draw.matrices.size() &&
++            std::abs(val(0))+std::abs(val(1))+std::abs(val(2)) > 1e-6f)
++          draw.matrices[draw.matrixCount++] = reg;
++      }
++      if (draw.matrixCount) {
++        // Copy through the last register read by this shader. Data beyond that
++        // register is never fetched (same mask as copyConstants above).
++        for (int word=3;word>=0;--word) {
++          uint64_t mask=vs->entry->floatConstantMask[word];
++          if (mask) {
++            draw.bytes=16*(64*word+64-__builtin_clzll(mask));
++            break;
++          }
++        }
++        auto& shadow=g_stereoConstants[g_frame];
++        draw.shadowOffset=shadow.size();
++        shadow.resize(shadow.size()+draw.bytes/4);
++        copyConstants(reinterpret_cast<uint8_t*>(shadow.data()+draw.shadowOffset),
++                      vsSource,vs->entry->floatConstantMask,256);
++        auto& draws=g_stereoDraws[g_frame];
++        if (interpIndex >= 0) {
++          draw.tag = size_t(interpIndex);
++          InterpCaptured(interpIndex).stereo = true;
++        } else {
++          record.interpIndex = int32_t(draws.size());
++          draw.tag = draws.size();
++        }
++        draws.push_back(std::move(draw));
++      }
++    }
++  }
+   record.indexed = indexed;
+   record.indexView = indexView;
+   record.drawCount = drawCount;
+@@ -6383,7 +6613,265 @@ void WriteInterpShots() {
+   g_interpShots.clear();
+ }
+ 
+-void Present(HostTexture* frontBuffer) {
++// Copies only the camera-bearing draw constants. Each eye reuses textures,
++// pipelines, skinning data and the simulation tick's captured command stream.
++void MakeEyeConstants(uint32_t frame, const vr::Eye& eye, bool original, const InterpFrames* midpoint,
++                      std::vector<std::array<uint64_t,3>>& constants) {
++  static const float units=[] {
++    const char* s=std::getenv("NG2_VR_UNITS_PER_METER");
++    float value=s ? std::strtof(s,nullptr) : 1.0f;
++    return std::isfinite(value) && value>0.0f && value<=10000.0f ? value : 1.0f;
++  }();
++  const auto plane = vr::HudPlane::InEye(eye, 0.72f, ng2::aspect::Aspect());
++  g_hudReplayShared.clear();
++  for (const auto& hud : g_hudDraws[frame]) {
++    const auto params = vr::MapHudRegion(plane, hud.region);
++    if (original) {
++      std::memcpy(hud.params.data, &params, sizeof(params));
++    } else {
++      auto copy = AllocateFrom(g_interpUploads[frame], sizeof(SharedConstants) + sizeof(params) + 16);
++      constexpr size_t aligned = (sizeof(SharedConstants) + 15) & ~size_t(15);
++      std::memcpy(copy.data, &hud.shared, sizeof(SharedConstants));
++      reinterpret_cast<SharedConstants*>(copy.data)->hudParams = copy.address + aligned;
++      std::memcpy(copy.data + aligned, &params, sizeof(params));
++      g_hudReplayShared.push_back(copy.address);
++    }
++  }
++  vr::EyeTransform transform(eye, units);
++  const auto& draws=g_stereoDraws[frame];
++  if (midpoint) constants = midpoint->phases.front();
++  else constants.assign(draws.empty() ? 0 : draws.back().tag + 1, {});
++  for (size_t i=0;i<draws.size();i++) {
++    const auto& draw=draws[i];
++    auto& push = constants[draw.tag];
++    if (!midpoint) push = draw.push;
++    const auto* cpu = g_stereoConstants[frame].data() + draw.shadowOffset;
++    if (midpoint && draw.tag < midpoint->stereoConstants.size()) {
++      const auto& interpolated = midpoint->stereoConstants[draw.tag];
++      if (interpolated.size() * sizeof(uint32_t) >= draw.bytes) cpu = interpolated.data();
++    }
++    uint8_t* dest=draw.constants;
++    if (!original) {
++      auto copy=AllocateFrom(g_interpUploads[frame], draw.bytes);
++      dest=copy.data;
++      std::memcpy(dest,cpu,draw.bytes);
++      push[0]=copy.address;
++    }
++    for (unsigned n = 0; n < draw.matrixCount; ++n) {
++      uint16_t reg = draw.matrices[n];
++      float matrix[16];
++      std::memcpy(matrix,cpu+4*reg,sizeof(matrix));
++      transform.Project(matrix, draw.lens);
++      std::memcpy(dest+16*reg,matrix,sizeof(matrix));
++    }
++  }
++}
++
++// Scan-out and gamma just as for the desktop. For authored menus and movies
++// use a head-relative screen with the same angular extent in both views.
++void ScanEye(uint32_t frame, uint32_t index, const vr::Eye& eye, RenderCommandList* list,
++             uint32_t descriptor, uint32_t gamma, float aspect, float panelTangent) {
++  const bool flat = panelTangent > 0;
++  auto& slot=g_stereoSlots[frame];
++  auto& target=slot.color[index];
++  auto& fb=slot.output[index];
++  if (!target) {
++    target=g_device->createTexture(RenderTextureDesc::Texture2D(eye.width,eye.height,1,
++                                BACKBUFFER_FORMAT,RenderTextureFlag::RENDER_TARGET));
++    if (!target) { REXLOG_ERROR("VR: eye output allocation failed"); return; }
++    const RenderTexture* colors[]={target.get()};
++    RenderFramebufferDesc desc{};
++    desc.colorAttachments=colors;
++    desc.colorAttachmentsCount=1;
++    fb=g_device->createFramebuffer(desc);
++  }
++  if (!fb) return;
++  list->barriers(RenderBarrierStage::GRAPHICS,RenderTextureBarrier(target.get(),RenderTextureLayout::COLOR_WRITE));
++  list->setFramebuffer(fb.get());
++  list->clearColor(0,RenderColor(0,0,0,1));
++  if (descriptor) {
++    RenderViewport viewport(0,0,float(eye.width),float(eye.height));
++    RenderRect rect(0,0,int32_t(eye.width),int32_t(eye.height));
++    struct PanelPush { uint32_t source, sampler, gamma, padding; uint64_t plane; };
++    PanelPush push{descriptor, SAMPLER_LINEAR_CLAMP, gamma, 0, 0};
++    if (flat) {
++      auto plane = vr::HudPlane::InEye(eye, panelTangent, aspect);
++      auto upload = AllocateFrom(g_interpUploads[frame], sizeof(plane), 16);
++      std::memcpy(upload.data, &plane, sizeof(plane));
++      push.plane = upload.address;
++    }
++    list->setGraphicsPipelineLayout(g_pipelineLayout.get());
++    list->setPipeline(flat ? g_panelPipeline.get() : g_presentPipeline.get());
++    list->setGraphicsDescriptorSet(g_textureDescriptorSet.get(),0);
++    list->setGraphicsDescriptorSet(g_textureDescriptorSet.get(),1);
++    list->setGraphicsDescriptorSet(g_textureDescriptorSet.get(),2);
++    list->setGraphicsDescriptorSet(g_samplerDescriptorSet.get(),3);
++    list->setGraphicsPushConstants(0,&push,0,sizeof(push));
++    list->setViewports(&viewport,1);
++    list->setScissors(&rect,1);
++    list->drawInstanced(flat ? 6 : 3,1,0,0);
++  }
++  list->barriers(RenderBarrierStage::GRAPHICS | RenderBarrierStage::COPY,
++                 RenderTextureBarrier(target.get(),RenderTextureLayout::COPY_SOURCE));
++  vr::BlitEye(index,vr::CommandBuffer(list),vr::Image(target.get()),VK_FORMAT_B8G8R8A8_UNORM,
++              eye.width,eye.height);
++}
++
++float MenuHalfTangent() {
++  static const float tangent = [] {
++    float degrees = 48;
++    if (const char* value = std::getenv("NG2_VR_MENU_WIDTH")) {
++      float parsed = 0;
++      const char* end = value + std::strlen(value);
++      auto result = std::from_chars(value, end, parsed, std::chars_format::fixed);
++      if (result.ec == std::errc{} && result.ptr == end && parsed >= 30 && parsed <= 75)
++        degrees = parsed;
++    }
++    return std::tan(degrees * 0.00872664626f);
++  }();
++  return tangent;
++}
++
++template<class Submit>
++void PresentStereo(RenderCommandList* original, uint32_t frame, uint32_t descriptor, uint32_t gamma,
++                   float aspect, uint32_t menu, bool movie, PictureLayouts& layouts, const std::vector<CarriedTexture>& carried,
++                   bool prologue, uint32_t presentMark, uint32_t endMark, Submit& submit, const InterpFrames* motion) {
++  bool submitted=false;
++  auto finishOriginal=[&] {
++    WriteGpuMark(original,frame,presentMark);
++    WriteGpuMark(original,frame,endMark);
++    EndStereoTiming(original,frame,0);
++    original->end();
++    submit(original,nullptr,0,nullptr,0);
++    submitted=true;
++  };
++  vr::Eye eyes[2]{};
++  if (prologue) {
++    const RenderCommandList* copy[]={g_prologueLists[frame].get()};
++    g_queue->executeCommandLists(copy,1);
++  }
++  if (!vr::BeginFrame(eyes)) { finishOriginal(); return; }
++  // Inventory can render a 3D model, and the pause screen can contain a
++  // frozen image of the world. Composite the authored menu once, including
++  // those objects, then project it into each eye. HUD-only gameplay stays 3D.
++  const bool flat = menu || movie || g_stereoDraws[frame].empty();
++  auto panelTangent = [&] {
++    return vr::FitMenuPanel(eyes, aspect, movie && !menu ? 0.64f : MenuHalfTangent());
++  };
++  static uint32_t previousMenu = 0;
++  if (menu != previousMenu) {
++    REXLOG_INFO("VR: menu groups {} (inventory=1 pause=2 title=4), panel width {:.1f} degrees",
++                menu, menu ? 114.59156f * std::atan(panelTangent()) : 0.0f);
++    previousMenu = menu;
++  }
++  // Schedule display frames on the headset's clock. At 90 Hz this alternates
++  // one and two *complete pairs* per tick. At 120 Hz each tick gets two pairs.
++  static double credit=0;
++  const auto period=vr::PeriodNs();
++  double cadence=period>0 ? std::clamp(1e9/(60.0*period),1.0,2.0) : 1.0;
++  const auto pairWork=g_pairWorkNs.load(std::memory_order_relaxed);
++  // Keep the game stepping at 60 when an extra pair would overrun the
++  // simulation tick. Image size, antialiasing and both views stay intact.
++  if (!flat && pairWork>0) cadence=std::min(cadence,std::clamp(16.4e6/pairWork,1.0,2.0));
++  credit+=cadence;
++  const int pairs=std::min(2,int(credit+0.00001));
++  credit-=pairs;
++  if (!flat) g_stereoSlots[frame].timedPairs=unsigned(pairs);
++  layouts.NoteEnd(); // the original has already been recorded on this thread
++
++  static uint64_t tick=0;
++  if (++tick%120==0) {
++    REXLOG_INFO("VR: simulation tick {}, {} perspective draws, {} display pair(s), eye {}x{}, GPU {:.2f} ms/pair",
++                tick, g_stereoDraws[frame].size(), pairs, eyes[0].width,eyes[0].height, double(pairWork)/1e6);
++  }
++  if (flat) {
++    // Menus and prerendered movies are planar. Render their content once,
++    // then scan it into both independently projected eye rectangles.
++    float width = panelTangent();
++    ScanEye(frame,0,eyes[0],original,descriptor,gamma,aspect,width);
++    ScanEye(frame,1,eyes[1],original,descriptor,gamma,aspect,width);
++    if (pairs==1) {
++      finishOriginal();
++      vr::EndFrame();
++      return;
++    }
++    WriteGpuMark(original,frame,presentMark);
++    WriteGpuMark(original,frame,endMark);
++    EndStereoTiming(original,frame,0);
++    original->end();
++    const RenderCommandList* lists[]={original};
++    g_queue->executeCommandLists(lists,1);
++    vr::EndFrame();
++    auto& refresh=g_stereoSlots[frame].replay[0];
++    if (!refresh) refresh=g_queue->createCommandList();
++    refresh->begin();
++    bool show=vr::BeginFrame(eyes);
++    if (show) {
++      width = panelTangent();
++      ScanEye(frame,0,eyes[0],refresh.get(),descriptor,gamma,aspect,width);
++      ScanEye(frame,1,eyes[1],refresh.get(),descriptor,gamma,aspect,width);
++    }
++    refresh->end();
++    submit(refresh.get(),nullptr,0,nullptr,0);
++    if (show) vr::EndFrame();
++    return;
++  }
++  int replayIndex=0;
++  std::vector<std::array<uint64_t,3>> constants;
++  for (int pair=0;pair<pairs;pair++) {
++    if (pair && !vr::BeginFrame(eyes)) break;
++    const InterpFrames* midpoint = pair == 0 && pairs == 2 && motion && !motion->phases.empty() ? motion : nullptr;
++    for (uint32_t i=0;i<2;i++) {
++      const bool last=pair==pairs-1 && i==1;
++      RenderCommandList* list=original;
++      if (!last) {
++        auto& replay=g_stereoSlots[frame].replay[replayIndex++];
++        if (!replay) replay=g_queue->createCommandList();
++        list=replay.get();
++        list->begin();
++        BeginStereoTiming(list,frame,unsigned(replayIndex));
++        layouts.BeforeRecord();
++        if (replayIndex==1) {
++          SaveCarried(list,carried);
++          layouts.BackToStart(list);
++        }
++        MakeEyeConstants(frame,eyes[i],false,midpoint,constants);
++        g_replayConstants=&constants;
++        g_replayCopies=midpoint && !midpoint->copies.empty() ? &midpoint->copies.front() : nullptr;
++        g_frameLogs[frame].RunKeep(list);
++        g_replayConstants=nullptr;
++        g_replayCopies=nullptr;
++      } else {
++        layouts.AtEnd();
++        MakeEyeConstants(frame,eyes[i],true,nullptr,constants);
++      }
++      ScanEye(frame,i,eyes[i],list,descriptor,gamma,aspect,0);
++      if (last) {
++        finishOriginal();
++      } else {
++        RestoreCarried(list,carried);
++        layouts.BackToStart(list);
++        EndStereoTiming(list,frame,unsigned(replayIndex));
++        list->end();
++        const RenderCommandList* lists[]={list};
++        g_queue->executeCommandLists(lists,1);
++      }
++    }
++    const bool presented = vr::EndFrame();
++    if (presented && VrMotionEnabled()) {
++      static uint64_t completePairs = 0, movingMidpoints = 0;
++      ++completePairs;
++      if (midpoint && midpoint->stereoMoved) ++movingMidpoints;
++      if (completePairs % 120 == 0)
++        REXLOG_INFO("VR: {} submitted scene pairs, {} with interpolated game motion",
++                    completePairs, movingMidpoints);
++    }
++  }
++  if (!submitted) { layouts.AtEnd(); finishOriginal(); }
++}
++
++
++void Present(HostTexture* frontBuffer, uint32_t menu) {
+   StageTimer timer(Stage::kPresent);
+   {
+     static uint32_t lastTicks = 0;
+@@ -6468,7 +6956,8 @@ void Present(HostTexture* frontBuffer) {
+   if (frontBuffer) {
+     Transition(*frontBuffer, RenderTextureLayout::SHADER_READ);
+   }
+-  HostTexture* source = movie && movie->descriptor ? movie : frontBuffer;
++  bool movieSelected = movie && movie->descriptor && !(menu && frontBuffer);
++  HostTexture* source = movieSelected ? movie : frontBuffer;
+   uint32_t sourceDescriptor = source ? source->descriptor : 0;
+   float aspect = source && source == movie ? float(movie->width) / float(movie->height)
+                                            : ng2::aspect::Aspect();
+@@ -6483,8 +6972,10 @@ void Present(HostTexture* frontBuffer) {
+   const bool interpWanted = source == frontBuffer && sourceDescriptor;
+   std::vector<CarriedTexture> carried;
+   PictureLayouts layouts;
+-  if (InterpEnabled()) {
++  if (InterpEnabled() || VrMotionEnabled()) {
+     interpJob = StartInterpBuild(frame, g_frameCount, SteadyNs());
++  }
++  if (InterpEnabled() || vr::Requested()) {
+     carried = TakeCarried();
+     layouts.Take();
+   }
+@@ -6504,7 +6995,7 @@ void Present(HostTexture* frontBuffer) {
+     list->end();
+   }
+   // The frame's submit: the prologue first, once.
+-  auto submit = [frame, prologue](RenderCommandList* list, RenderCommandSemaphore** waits,
++  auto submit = [frame, prologue = prologue && !vr::Requested()](RenderCommandList* list, RenderCommandSemaphore** waits,
+                                   uint32_t waitCount, RenderCommandSemaphore** signals,
+                                   uint32_t signalCount) mutable {
+     const RenderCommandList* lists[2] = {g_prologueLists[frame].get(), list};
+@@ -6567,6 +7058,12 @@ void Present(HostTexture* frontBuffer) {
+     if (!interpWanted) {
+       interp.reset();
+     }
++    if (vr::Requested()) {
++      PresentStereo(list, frame, sourceDescriptor, gamma, aspect, menu, movieSelected, layouts, carried, prologue,
++                    presentMark, endMark, submit, interp.get());
++      FrameSubmitted();
++      return;
++    }
+     static int32_t loggedMode = -1;
+     // NG2_INTERP: the presenter shows a picture each refresh itself; mailbox
+     // presents don't block (a FIFO present in full screen may wait for the
+@@ -7215,8 +7712,8 @@ void CreatePipelines() {
+   layoutBuilder.addDescriptorSet(textureSetBuilder);
+   layoutBuilder.addDescriptorSet(textureSetBuilder);
+   layoutBuilder.addDescriptorSet(samplerSetBuilder);
+-  layoutBuilder.addPushConstant(0, 4, PUSH_CONSTANT_SIZE,
+-                                RenderShaderStageFlag::VERTEX | RenderShaderStageFlag::PIXEL);
++  layoutBuilder.addPushConstant(0, 4, PUSH_CONSTANT_SIZE, RenderShaderStageFlag::VERTEX |
++                                RenderShaderStageFlag::GEOMETRY | RenderShaderStageFlag::PIXEL);
+   layoutBuilder.end();
+   g_pipelineLayout = layoutBuilder.create(g_device.get());
+ 
+@@ -7285,6 +7782,11 @@ void CreatePipelines() {
+   desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
+   desc.renderTargetCount = 1;
+   g_presentPipeline = g_device->createGraphicsPipeline(desc);
++  if (vr::Requested()) {
++    g_panelShader = CreateShader(g_vr_panel_vs, g_vr_panel_vs_size);
++    desc.vertexShader = g_panelShader.get();
++    g_panelPipeline = g_device->createGraphicsPipeline(desc);
++  }
+ 
+   g_rectListShader = CreateShader(g_rect_list_gs, g_rect_list_gs_size);
+   g_copyShader = CreateShader(g_copy_ps, g_copy_ps_size);
+@@ -7689,14 +8191,27 @@ int64_t DisplayClockNow() {
+ 
+ bool CreateHostDevice() {
+   std::lock_guard lock(g_mutex);
+-  g_resolutionScale = uint32_t(std::clamp(REXCVAR_GET(render_scale), 1, 8));
++  g_vrRenderExtent = {};
++  g_resolutionScale = ConfiguredRasterScale();
+   g_antialiasing = AntialiasingSetting();
+   RenderWindow renderWindow{};
+   if (!GetRenderWindow(renderWindow)) {
+     return false;
+   }
+ 
+-  g_interface = CreateVulkanInterface();
++  if (vr::Requested()) {
++    if (!vr::Initialize() || !vr::SupportsVulkanVersion(VK_API_VERSION_1_2)) {
++      REXLOG_ERROR("VR: cannot initialize the active OpenXR runtime for Vulkan 1.2");
++      return false;
++    }
++    VulkanRequirements requirements{vr::InstanceExtensions(), vr::DeviceExtensions(), vr::PhysicalDevice};
++    auto xrInterface = std::make_unique<VulkanInterface>(std::move(requirements));
++    if (xrInterface->isValid()) {
++      g_interface = std::move(xrInterface);
++    }
++  } else {
++    g_interface = CreateVulkanInterface();
++  }
+   if (!g_interface) {
+     REXLOG_ERROR("video: Vulkan is not available");
+     return false;
+@@ -7717,6 +8232,25 @@ bool CreateHostDevice() {
+   }
+ 
+   g_queue = g_device->createCommandQueue(RenderCommandListType::DIRECT);
++  if (vr::Requested()) {
++    auto* xrInterface = static_cast<VulkanInterface*>(g_interface.get());
++    auto* device = static_cast<VulkanDevice*>(g_device.get());
++    auto* queue = static_cast<VulkanCommandQueue*>(g_queue.get());
++    if (!queue || !vr::Bind(xrInterface->instance, device->physicalDevice, device->vk,
++                            queue->familyIndex, queue->queueIndex, vkGetInstanceProcAddr)) {
++      REXLOG_ERROR("VR: cannot bind the OpenXR session to the game's Vulkan queue");
++      return false;
++    }
++    // Both eye passes replay the same recorded render targets. Cover each
++    // view in full, then submit each eye into its own exact swapchain.
++    const auto left = vr::EyeExtent(0), right = vr::EyeExtent(1);
++    g_vrRenderExtent = {std::max(left.width, right.width), std::max(left.height, right.height)};
++    g_vrAuxiliaryScale = uint32_t(std::clamp(std::lround(std::sqrt(
++        double(g_vrRenderExtent.width) * g_vrRenderExtent.height / (1120.0 * 584.0))), 1L, 8L));
++    g_resolutionScale = ConfiguredRasterScale();
++    REXLOG_INFO("VR: render targets scene/post {}x{}, auxiliary scale {}",
++                g_vrRenderExtent.width, g_vrRenderExtent.height, g_vrAuxiliaryScale);
++  }
+   for (size_t i = 0; i < NUM_FRAMES; i++) {
+     g_commandLists[i] = g_queue->createCommandList();
+     g_prologueLists[i] = g_queue->createCommandList();
+@@ -7744,7 +8278,7 @@ bool CreateHostDevice() {
+               : g_device->getCapabilities().presentTiming ? (timing ? "not offered by the surface" : "off")
+                                                           : "not offered by the device");
+   SetInterpPictureCap();
+-  g_presentDrainCheck.store(g_swapChain != nullptr);
++  g_presentDrainCheck.store(g_swapChain != nullptr && !vr::Requested());
+   // NG2_TEST_DXGI_CLOCK=1 (Windows): the DXGI display clock even with present_wait.
+   static const bool forceDxgi = [] {
+ #if defined(_WIN32)
+@@ -7754,7 +8288,7 @@ bool CreateHostDevice() {
+     return false;
+ #endif
+   }();
+-  if (g_device->getCapabilities().presentWait && !forceDxgi) {
++  if (!vr::Requested() && g_device->getCapabilities().presentWait && !forceDxgi) {
+     g_displayRun.store(true);
+     g_displayThread = new std::thread([] {
+ #if defined(__linux__)
+@@ -7764,7 +8298,7 @@ bool CreateHostDevice() {
+     });
+   }
+ #if defined(_WIN32)
+-  else {
++  else if (!vr::Requested()) {
+     // (no present_wait, as on AMD's Windows driver: the monitor's vblanks from DXGI)
+     g_displayRun.store(true);
+     if (StartWindowsDisplayClock(renderWindow, &g_displayRun, SteadyNs, ReportWindowsVblank)) {
+@@ -7864,7 +8398,7 @@ struct ResolveReadbackItem {
+   xenos::xe_gpu_texture_fetch_t fetch{};
+   TextureFormatInfo info;
+   uint32_t width = 0, height = 0;  // guest texels
+-  uint32_t scale = 1;
++  uint32_t hostWidth = 0, hostHeight = 0;
+   uint32_t rowWidth = 0;  // host texels a row of the readback spans
+   RenderFormat format = RenderFormat::UNKNOWN;
+   const RenderBuffer* buffer = nullptr;
+@@ -7948,23 +8482,30 @@ uint16_t FloatToHalf(float f) {
+ // One guest texel's bytes (before the endian swap) from its host texels.
+ void CombineReadbackTexels(const ResolveReadbackItem& item, const uint8_t* data, uint32_t x,
+                            uint32_t y, uint8_t* out) {
+-  const uint32_t bytes = item.info.bytesPerBlock, scale = item.scale;
++  const uint32_t bytes = item.info.bytesPerBlock;
+   auto at = [&](uint32_t hx, uint32_t hy) {
+     return data + item.offset + (uint64_t(hy) * item.rowWidth + hx) * bytes;
+   };
+-  if (scale == 1) {
++  if (item.width == item.hostWidth && item.height == item.hostHeight) {
+     std::memcpy(out, at(x, y), bytes);
+     return;
+   }
+-  const uint32_t count = scale * scale;
++  auto boundary = [](uint32_t guest, uint32_t hostSize, uint32_t guestSize) {
++    return uint32_t((uint64_t(guest) * hostSize + guestSize / 2) / guestSize);
++  };
++  uint32_t x0 = std::min(boundary(x, item.hostWidth, item.width), item.hostWidth - 1);
++  uint32_t y0 = std::min(boundary(y, item.hostHeight, item.height), item.hostHeight - 1);
++  uint32_t x1 = std::max(x0 + 1, boundary(x + 1, item.hostWidth, item.width));
++  uint32_t y1 = std::max(y0 + 1, boundary(y + 1, item.hostHeight, item.height));
++  const uint32_t count = (x1 - x0) * (y1 - y0);
+   switch (item.format) {
+     case RenderFormat::R32_FLOAT:
+     case RenderFormat::R32G32_FLOAT:
+     case RenderFormat::R32G32B32A32_FLOAT: {
+       float sum[4] = {};
+-      for (uint32_t sy = 0; sy < scale; sy++) {
+-        for (uint32_t sx = 0; sx < scale; sx++) {
+-          const uint8_t* texel = at(x * scale + sx, y * scale + sy);
++      for (uint32_t sy = y0; sy < y1; sy++) {
++        for (uint32_t sx = x0; sx < x1; sx++) {
++          const uint8_t* texel = at(sx, sy);
+           for (uint32_t c = 0; c < bytes / 4; c++) {
+             float v;
+             std::memcpy(&v, texel + c * 4, 4);
+@@ -7979,9 +8520,9 @@ void CombineReadbackTexels(const ResolveReadbackItem& item, const uint8_t* data,
+     case RenderFormat::R16G16_FLOAT:
+     case RenderFormat::R16G16B16A16_FLOAT: {
+       float sum[4] = {};
+-      for (uint32_t sy = 0; sy < scale; sy++) {
+-        for (uint32_t sx = 0; sx < scale; sx++) {
+-          const uint8_t* texel = at(x * scale + sx, y * scale + sy);
++      for (uint32_t sy = y0; sy < y1; sy++) {
++        for (uint32_t sx = x0; sx < x1; sx++) {
++          const uint8_t* texel = at(sx, sy);
+           for (uint32_t c = 0; c < bytes / 2; c++) {
+             uint16_t h;
+             std::memcpy(&h, texel + c * 2, 2);
+@@ -8000,9 +8541,9 @@ void CombineReadbackTexels(const ResolveReadbackItem& item, const uint8_t* data,
+     case RenderFormat::R8G8B8A8_UNORM: {
+       for (uint32_t c = 0; c < bytes; c++) {
+         uint32_t sum = 0;
+-        for (uint32_t sy = 0; sy < scale; sy++) {
+-          for (uint32_t sx = 0; sx < scale; sx++) {
+-            sum += at(x * scale + sx, y * scale + sy)[c];
++        for (uint32_t sy = y0; sy < y1; sy++) {
++          for (uint32_t sx = x0; sx < x1; sx++) {
++            sum += at(sx, sy)[c];
+           }
+         }
+         out[c] = uint8_t((sum + count / 2) / count);
+@@ -8014,10 +8555,10 @@ void CombineReadbackTexels(const ResolveReadbackItem& item, const uint8_t* data,
+     case RenderFormat::R16G16B16A16_UNORM: {
+       for (uint32_t c = 0; c < bytes / 2; c++) {
+         uint32_t sum = 0;
+-        for (uint32_t sy = 0; sy < scale; sy++) {
+-          for (uint32_t sx = 0; sx < scale; sx++) {
++        for (uint32_t sy = y0; sy < y1; sy++) {
++          for (uint32_t sx = x0; sx < x1; sx++) {
+             uint16_t v;
+-            std::memcpy(&v, at(x * scale + sx, y * scale + sy) + c * 2, 2);
++            std::memcpy(&v, at(sx, sy) + c * 2, 2);
+             sum += v;
+           }
+         }
+@@ -8027,7 +8568,7 @@ void CombineReadbackTexels(const ResolveReadbackItem& item, const uint8_t* data,
+       return;
+     }
+     default:
+-      std::memcpy(out, at(x * scale, y * scale), bytes);  // the first host texel
++      std::memcpy(out, at(x0, y0), bytes);  // the first host texel
+       return;
+   }
+ }
+@@ -8036,10 +8577,10 @@ void CombineReadbackTexels(const ResolveReadbackItem& item, const uint8_t* data,
+ // buffer, to be written into guest memory when the frame is done.
+ void QueueResolveReadback(uint32_t address, const xenos::xe_gpu_texture_fetch_t& fetch,
+                           HostTexture& dest) {
+-  if (!ResolveReadbackOn() || !dest.texture || dest.scale == 0) {
++  if (!ResolveReadbackOn() || !dest.texture) {
+     return;
+   }
+-  uint32_t width = dest.width / dest.scale, height = dest.height / dest.scale;
++  uint32_t width = dest.guestWidth, height = dest.guestHeight;
+   // An F7 trace also writes the small resolves (up to 512x512: a shadow map, a reflection,
+   // a ripple map) as the GPU holds them, into its folder.
+   // (NG2_TRACE_RESOLVE_MAX=<side>: bigger ones too, the scene's copies)
+@@ -8108,7 +8649,8 @@ void QueueResolveReadback(uint32_t address, const xenos::xe_gpu_texture_fetch_t&
+       RenderTextureCopyLocation::Subresource(dest.texture.get()));
+   ResolveReadbackItem item;
+   item.address = address, item.fetch = fetch, item.info = info;
+-  item.width = width, item.height = height, item.scale = dest.scale, item.rowWidth = rowWidth;
++  item.width = width, item.height = height, item.rowWidth = rowWidth;
++  item.hostWidth = dest.width, item.hostHeight = dest.height;
+   item.format = dest.format, item.buffer = r.buffer.get(), item.offset = offset;
+   item.toGuest = toGuest;
+   if (dump) {
+@@ -8194,9 +8736,9 @@ void ApplyResolveReadbacks(uint32_t frame) {
+       if (data && !item.dumpPath.empty()) {
+         if (FILE* f = std::fopen(item.dumpPath.c_str(), "wb")) {
+           uint32_t bytes = RenderFormatSize(item.format);
+-          for (uint32_t y = 0; y < item.height * item.scale; y++) {
++          for (uint32_t y = 0; y < item.hostHeight; y++) {
+             std::fwrite(data + item.offset + uint64_t(y) * item.rowWidth * bytes, bytes,
+-                        item.width * item.scale, f);
++                        item.hostWidth, f);
+           }
+           std::fclose(f);
+         }
+@@ -8235,6 +8777,12 @@ void DestroyHostDevice() {
+     }
+   }
+   g_presenter.Stop();  // (its presents use the swapchain and queue)
++  vr::Shutdown();
++  for (auto& slot : g_stereoSlots) {
++    for (auto& output : slot.output) output.reset();
++    slot = StereoSlot{};
++  }
++  g_pairWorkNs.store(0);
+   StopPipelineWorkers();
+   g_pipelines.clear();
+   g_guestShaders.clear();
+@@ -8275,6 +8823,8 @@ void DestroyHostDevice() {
+   g_lastResolve.clear();
+   g_resolvedTextures.clear();
+   g_resolvedMemory.clear();
++  g_panelPipeline.reset();
++  g_panelShader.reset();
+   g_presentPipeline.reset();
+   g_presentShader.reset();
+   g_fullscreenShader.reset();
+@@ -8347,10 +8897,10 @@ void RunClear(uint32_t device, uint32_t rectCount, const int32_t (*rects)[4], ui
+   // to clear.
+   int32_t limitX = int32_t(target ? target->width : depth->width);
+   int32_t limitY = int32_t(target ? target->height : depth->height);
+-  int32_t scale = int32_t(target ? target->scale : depth->scale);  // guest to host pixels
++  const auto& surface = *(target ? target : depth);
+   // As D3D's Clear, within the scissor while the game has it on (a whole
+   // target clear then clears the scissor's rect).
+-  int32_t guestX = limitX / scale, guestY = limitY / scale;
++  int32_t guestX = int32_t(surface.guestWidth), guestY = int32_t(surface.guestHeight);
+   int32_t clip[4] = {0, 0, guestX, guestY};
+   bool scissor = guest::Load32(device + kScissorEnable) != 0;
+   if (scissor) {
+@@ -8368,10 +8918,12 @@ void RunClear(uint32_t device, uint32_t rectCount, const int32_t (*rects)[4], ui
+   std::vector<RenderRect> clearRects;
+   for (uint32_t i = 0; i < sourceCount; i++) {
+     // Clamped in guest pixels first: huge rects would overflow when scaled.
+-    RenderRect rect(std::clamp(sources[i][0], clip[0], std::max(clip[0], clip[2])) * scale,
+-                    std::clamp(sources[i][1], clip[1], std::max(clip[1], clip[3])) * scale,
+-                    std::clamp(sources[i][2], clip[0], std::max(clip[0], clip[2])) * scale,
+-                    std::clamp(sources[i][3], clip[1], std::max(clip[1], clip[3])) * scale);
++    auto edge = [&](int axis, int index, float factor) {
++      return RasterScale::edge(std::clamp(sources[i][index], clip[axis],
++                                          std::max(clip[axis], clip[axis + 2])), factor);
++    };
++    RenderRect rect(edge(0, 0, surface.scale.x), edge(1, 1, surface.scale.y),
++                    edge(0, 2, surface.scale.x), edge(1, 3, surface.scale.y));
+     if (rect.right > rect.left && rect.bottom > rect.top) {
+       clearRects.push_back(rect);
+     }
+@@ -8469,13 +9021,16 @@ void RunResolve(uint32_t device, uint32_t flags, uint32_t sourceRect, uint32_t d
+       uint32_t dy = destPoint ? guest::Load32(destPoint + 4) : 0;
+       // Guest pixels to the targets' host pixels.
+       if (sourceRect) {
+-        int32_t scale = int32_t(target->scale);
+-        x1 *= scale, y1 *= scale, x2 *= scale, y2 *= scale;
++        x1 = RasterScale::edge(x1, target->scale.x);
++        x2 = RasterScale::edge(x2, target->scale.x);
++        y1 = RasterScale::edge(y1, target->scale.y);
++        y2 = RasterScale::edge(y2, target->scale.y);
+       }
+-      dx *= target->scale, dy *= target->scale;
++      dx = uint32_t(RasterScale::edge(dx, dest->scale.x));
++      dy = uint32_t(RasterScale::edge(dy, dest->scale.y));
+       if (dx < dest->width && dy < dest->height) {
+-        x1 = std::max(x1, 0);
+-        y1 = std::max(y1, 0);
++        x1 = std::clamp(x1, 0, int32_t(target->width));
++        y1 = std::clamp(y1, 0, int32_t(target->height));
+         x2 = std::min({x2, int32_t(target->width), x1 + int32_t(dest->width - dx)});
+         y2 = std::min({y2, int32_t(target->height), y1 + int32_t(dest->height - dy)});
+       } else {
+@@ -8571,6 +9126,31 @@ uint32_t NormalMapSlots(uint32_t container) {
+   return slots;
+ }
+ 
++// Only matrices actually declared and consumed by this vertex shader are
++// changed. ViewProj is also used for an orthographic light, tested per draw.
++std::vector<uint16_t> StereoMatrixRegisters(uint32_t container, uint32_t bytes,
++                                            const ShaderCacheEntry& entry) {
++  std::vector<uint16_t> result;
++  uint32_t offset=guest::Load32(container+16);
++  if (!offset || uint64_t(offset)+32 > bytes) return result;
++  uint32_t size=guest::Load32(container+offset), table=container+offset+4;
++  if (size<28 || uint64_t(offset)+4+size>bytes) return result;
++  uint32_t count=guest::Load32(table+12), infos=guest::Load32(table+16);
++  if (count>256 || uint64_t(infos)+count*20>size) return result;
++  for (uint32_t i=0;i<count;i++) {
++    uint32_t info=table+infos+i*20, at=guest::Load32(info);
++    uint16_t reg=guest::Load16(info+6);
++    if (at>=size || reg>252 || guest::Load16(info+4)!=2 || guest::Load16(info+8)!=4) continue;
++    const char* name=reinterpret_cast<const char*>(guest::Virtual(table+at));
++    std::string_view key(name,strnlen(name,std::min(40u,size-at)));
++    if (key!="WorldViewProj" && key!="gWorldViewProj" && key!="ViewProj") continue;
++    bool used=true;
++    for (unsigned r=reg;r<reg+4u;r++) used &= (entry.floatConstantMask[r/64] >> (r%64)) & 1u;
++    if (used) result.push_back(reg);
++  }
++  return result;
++}
++
+ void RunCreateShader(uint32_t object, uint32_t container, bool pixel) {
+   std::lock_guard lock(g_mutex);
+   if (!g_device || !object || !container) {
+@@ -8590,6 +9170,9 @@ void RunCreateShader(uint32_t object, uint32_t container, bool pixel) {
+     shader->colorOutputs = guest::Load32(header + 28) & 0xF;
+     shader->normalMapSlots = NormalMapSlots(container);
+   } else {
++    if (vr::Requested() && shader->entry) {
++      shader->cameraMatrices=StereoMatrixRegisters(container, size, *shader->entry);
++    }
+     // Declared vertex elements (address, usage, usage index) in container order.
+     uint32_t header = container + guest::Load32(container + 24);
+     uint32_t base = guest::Load32(header + 24);
+@@ -8709,7 +9292,7 @@ void UpdateGammaTable(uint32_t device) {
+ // A new render_scale or antialiasing, between frames: the render targets are
+ // made again at the new size and sample count (their contents start over).
+ void ApplyRenderScale() {
+-  uint32_t scale = uint32_t(std::clamp(REXCVAR_GET(render_scale), 1, 8));
++  uint32_t scale = ConfiguredRasterScale();
+   uint32_t samples = AntialiasingSetting();
+   if (scale == g_resolutionScale && samples == g_antialiasing) {
+     return;
+@@ -8732,7 +9315,7 @@ void ApplyRenderScale() {
+   REXLOG_INFO("video: render scale {}, antialiasing {}", scale, samples);
+ }
+ 
+-void RunSwap(uint32_t device, uint32_t frontBuffer) {
++void RunSwap(uint32_t device, uint32_t frontBuffer, uint32_t menu) {
+   std::lock_guard lock(g_mutex);
+   if (!g_device) {
+     return;
+@@ -8757,7 +9340,7 @@ void RunSwap(uint32_t device, uint32_t frontBuffer) {
+                   front ? "found" : "not resolved");
+     }
+   }
+-  Present(front);
++  Present(front, menu);
+   ApplyRenderScale();
+   ReportProfile();
+ }
+@@ -8808,6 +9391,7 @@ enum class Rec : uint32_t { kDraw, kInline, kClear, kResolve, kSwap };
+ struct RecHeader {
+   Rec type;
+   uint32_t bytes;  // the whole record, this header and the delta included
++  bool inUiPass, fullScreenFill;
+ };
+ struct DrawArgs {
+   uint32_t primitive, start, count, indexed, startIndex;
+@@ -8829,7 +9413,7 @@ struct ResolveArgs {
+   uint8_t rect[16], point[8], color[16], textureHeader[kTextureBytes];
+ };
+ struct SwapArgs {
+-  uint32_t frontBuffer;
++  uint32_t frontBuffer, menu;
+   uint8_t format[4];
+   uint8_t gamma[kGammaBytes];
+   uint8_t frontHeader[kTextureBytes];
+@@ -8909,7 +9493,7 @@ void Put(const T& value) {
+ void BeginRecord(Rec type, uint32_t device) {
+   auto& w = g_worker;
+   w.record.clear();
+-  Put(RecHeader{type, 0});
++  Put(RecHeader{type, 0, ng2::aspect::In2DPass(), ng2::aspect::FullScreenFill()});
+   if (device != w.device) {
+     w.device = device;
+     std::memset(w.shadow, 0xA5, sizeof(w.shadow));  // all blocks sent again
+@@ -9129,6 +9713,8 @@ void Replay(const uint8_t* p) {
+   RecHeader h;
+   std::memcpy(&h, p, sizeof(h));
+   const RecHeader* header = &h;
++  g_workerUiPass = h.inUiPass;
++  g_workerFullScreenFill = h.fullScreenFill;
+   const uint8_t* at = p + sizeof(RecHeader);
+   uint32_t count;
+   std::memcpy(&count, at, 4);
+@@ -9212,7 +9798,7 @@ void Replay(const uint8_t* p) {
+       std::memcpy(mirror + kFrontFormat, a.format, sizeof(a.format));
+       std::memcpy(mirror + kGamma, a.gamma, sizeof(a.gamma));
+       std::memcpy(mirror + kMirrorTexture, a.frontHeader, sizeof(a.frontHeader));
+-      RunSwap(device, a.frontBuffer ? w.mirror + kMirrorTexture : 0);
++      RunSwap(device, a.frontBuffer ? w.mirror + kMirrorTexture : 0, a.menu);
+       w.stagingHalf ^= 1;
+       w.stagingUsed = 0;
+       break;
+@@ -9341,17 +9927,19 @@ void OnResolve(uint32_t device, uint32_t flags, uint32_t sourceRect, uint32_t de
+ }
+ 
+ void OnSwap(uint32_t device, uint32_t frontBuffer) {
++  const uint32_t menu = vr::Requested() ? ng2::aspect::ConsumeMenuFrame() : 0;
+   uint64_t swaps;
+   {
+     std::unique_lock lock(g_worker.producer);
+     if (!Recording()) {
+       lock.unlock();
+-      RunSwap(device, frontBuffer);
++      RunSwap(device, frontBuffer, menu);
+       return;
+     }
+     FlushInline();
+     SwapArgs a{};
+     a.frontBuffer = frontBuffer;
++    a.menu = menu;
+     std::memcpy(a.format, guest::Virtual(device + kFrontFormat), sizeof(a.format));
+     std::memcpy(a.gamma, guest::Virtual(device + kGamma), sizeof(a.gamma));
+     if (frontBuffer) {
