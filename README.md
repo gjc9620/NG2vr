@@ -32,8 +32,8 @@
 
 ```shell
 git clone https://github.com/gjc9620/NG2vr.git
-git clone --branch v0.7.1 --depth 1 --recurse-submodules https://github.com/gamboozino/ng2recomp.git ng2-vr-src
-python NG2vr/source_kit.py apply ng2-vr-src
+git -c core.longpaths=true clone --branch v0.7.1 --depth 1 --recurse-submodules https://github.com/gamboozino/ng2recomp.git ng2-vr-src
+py -3 NG2vr/source_kit.py apply ng2-vr-src
 ```
 
 按上游说明准备 `game_files/default.xex` 和 `game_files/default.xexp`。从 x64 Visual Studio 开发者终端运行 `ng2-vr-src/packaging/windows/build-vr.ps1`，传入 `-FFmpegRoot` 和 `-OpenXRRoot`。[构建、测试与打包说明](SOURCE.txt)
