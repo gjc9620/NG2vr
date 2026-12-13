@@ -363,10 +363,17 @@ index 7734df1..864b5cb 100644
 +    output.Append(ProjectHudCorner(input[b]));
  }
 diff --git a/src/gpu/video.cpp b/src/gpu/video.cpp
-index f9bcc24..c03775b 100644
+index f9bcc24..5a981bf 100644
 --- a/src/gpu/video.cpp
 +++ b/src/gpu/video.cpp
-@@ -19,6 +19,7 @@
+@@ -13,12 +13,14 @@
+ 
+ #include "video.h"
+ #include "../aspect.h"
++#include "../gameplay.h"
+ #include "../movie/movie.h"
+ #include "prompts.h"
+ #include "win_display.h"
  
  #include <atomic>
  #include <bit>
@@ -374,7 +381,7 @@ index f9bcc24..c03775b 100644
  #include <chrono>
  #include <cmath>
  #include <condition_variable>
-@@ -83,9 +84,16 @@
+@@ -83,9 +85,16 @@
  #include "guest.h"
  #include "interp.h"
  #include "menu_label.h"
@@ -391,7 +398,7 @@ index f9bcc24..c03775b 100644
  extern const uint8_t g_fullscreen_vs[];
  extern const size_t g_fullscreen_vs_size;
  extern const uint8_t g_present_ps[];
-@@ -212,6 +220,25 @@ uint32_t g_menuLabelBase = 0;
+@@ -212,6 +221,25 @@ uint32_t g_menuLabelBase = 0;
  uint32_t g_menuAtlasPalette = 0;
  uint64_t g_menuAtlasPaletteFrame = ~0ull;
  
@@ -417,7 +424,7 @@ index f9bcc24..c03775b 100644
  struct HostTexture {
    std::unique_ptr<RenderTexture> texture;
    RenderTextureLayout layout = RenderTextureLayout::UNKNOWN;
-@@ -222,8 +249,18 @@ struct HostTexture {
+@@ -222,8 +250,18 @@ struct HostTexture {
    std::unique_ptr<RenderTextureView> view;  // for the texture heap
    uint32_t descriptor = 0;                    // in the texture heap, 0 = none
    bool float7e3 = false;  // a color target last bound as 2_10_10_10_FLOAT
@@ -437,7 +444,7 @@ index f9bcc24..c03775b 100644
  };
  
  struct DescriptorAllocator {
-@@ -332,7 +369,8 @@ DescriptorAllocator g_descriptors;
+@@ -332,7 +370,8 @@ DescriptorAllocator g_descriptors;
  
  std::unique_ptr<RenderShader> g_fullscreenShader;
  std::unique_ptr<RenderShader> g_presentShader;
@@ -447,7 +454,7 @@ index f9bcc24..c03775b 100644
  std::unique_ptr<RenderShader> g_rectListShader;
  std::unique_ptr<RenderShader> g_copyShader;
  std::unique_ptr<RenderShader> g_copy7e3Shader;
-@@ -1054,6 +1092,8 @@ struct GuestShader {
+@@ -1054,6 +1093,8 @@ struct GuestShader {
    // Pixel shaders: the sampler slots of their normal maps (bit n = slot n),
    // by the names in the container's constant table.
    uint32_t normalMapSlots = 0;
@@ -456,7 +463,7 @@ index f9bcc24..c03775b 100644
  };
  std::unordered_map<uint32_t, std::unique_ptr<GuestShader>> g_guestShaders;
  std::unique_ptr<uint8_t[]> g_spirvCache;
-@@ -1085,6 +1125,13 @@ uint64_t g_frameCount = 0;
+@@ -1085,6 +1126,13 @@ uint64_t g_frameCount = 0;
  // many host pixels per guest pixel each way (render_scale, applied between
  // frames by ApplyRenderScale).
  uint32_t g_resolutionScale = 1;
@@ -470,7 +477,7 @@ index f9bcc24..c03775b 100644
  // MSAA samples for the targets the game multisamples (antialiasing, applied
  // with the render scale).
  uint32_t g_antialiasing = 2;
-@@ -1502,7 +1549,7 @@ bool RenderThreadEnabled() {
+@@ -1502,7 +1550,7 @@ bool RenderThreadEnabled() {
      const char* v = std::getenv("NG2_RENDER_THREAD");
      return !(v && v[0] == '0');
    }();
@@ -479,7 +486,7 @@ index f9bcc24..c03775b 100644
  }
  
  // The render thread's current command list (the frame's, from its begin).
-@@ -1614,6 +1661,106 @@ class OpArena {
+@@ -1614,6 +1662,139 @@ class OpArena {
  // present with each draw's vertex constants part of the way from the last
  // frame's, for pictures between the two (interp.cpp).
  OpArena g_frameLogs[NUM_FRAMES];
@@ -541,10 +548,43 @@ index f9bcc24..c03775b 100644
 +  return g_workerUiPass ? *g_workerUiPass : ng2::aspect::In2DPass();
 +}
 +std::vector<uint32_t> g_stereoConstants[NUM_FRAMES];
-+// At most two display frames per simulation tick, two eyes per display frame.
-+// The last eye uses the game's own list, whose fence protects the entire slot.
++// A 30 Hz guest frame can span four 120 Hz display frames. The final eye uses
++// the game's original list; the slot fence covers all its preceding replays.
++constexpr unsigned kMaxStereoPairs = 4;
++struct VrGuestCadence {
++  int64_t swapNs = 0;
++  uint32_t requestedVblanks = 0;
++  bool scripted = false, measuredHalfRate = false;
++};
++std::atomic<int64_t> g_latestVrSwapNs{0};
++
++// Called under the producer mutex, before waiting for the draw worker.
++// Never turn a slow gameplay frame into an intentional 30 Hz animation.
++VrGuestCadence CaptureVrCadence() {
++  VrGuestCadence tick;
++  tick.swapNs = SteadyNs();
++  tick.requestedVblanks = guest::Load32(0x84C5342C); // guest frame limiter, frame_wait.cpp
++  tick.scripted = ng2::gameplay::InCutscene();
++  const uint32_t vblanks = guest::Load32(0x84C55B50);
++  static int64_t previousNs = 0;
++  static uint32_t previousBlank = 0;
++  static unsigned eligible = 0;
++  const int64_t gap = tick.swapNs - previousNs;
++  const uint32_t elapsedBlanks = vblanks - previousBlank;
++  if (!tick.scripted || gap < 27'000'000 || gap > 40'000'000 ||
++      elapsedBlanks < 1 || elapsedBlanks > 3) {
++    eligible = 0;
++  } else if (elapsedBlanks == 2 && eligible < 4) {
++    ++eligible;
++  }
++  tick.measuredHalfRate = eligible == 4;
++  previousNs = tick.swapNs;
++  previousBlank = vblanks;
++  g_latestVrSwapNs.store(tick.swapNs, std::memory_order_relaxed);
++  return tick;
++}
 +struct StereoSlot {
-+  std::unique_ptr<RenderCommandList> replay[3];
++  std::unique_ptr<RenderCommandList> replay[2*kMaxStereoPairs - 1];
 +  std::unique_ptr<RenderQueryPool> timestamps;
 +  unsigned timedLists = 0, timedPairs = 0;
 +  std::unique_ptr<RenderTexture> color[2];
@@ -573,7 +613,7 @@ index f9bcc24..c03775b 100644
 +}
 +void BeginStereoTiming(RenderCommandList* l,uint32_t frame,unsigned index) {
 +  auto& s=g_stereoSlots[frame];
-+  if (!s.timestamps) s.timestamps=g_device->createQueryPool(8);
++  if (!s.timestamps) s.timestamps=g_device->createQueryPool(4*kMaxStereoPairs);
 +  if (!s.timestamps) return;
 +  l->resetQueryPool(s.timestamps.get(),index*2,2);
 +  l->writeTimestamp(s.timestamps.get(),index*2);
@@ -586,7 +626,7 @@ index f9bcc24..c03775b 100644
  bool g_logOps = false;     // game thread: commands are being kept
  int32_t g_drawTag = -1;    // game thread: the draw whose push constants come next
  // Render thread: while a log runs again, each tagged draw's push constants.
-@@ -1634,15 +1781,19 @@ bool g_drawMemExport = false;
+@@ -1634,15 +1815,19 @@ bool g_drawMemExport = false;
  // state on once more (the effect sped up, and the next frame starting from a
  // picture's state instead of the last frame's): it's saved before the
  // pictures and put back after each one (SaveCarried, RestoreCarried).
@@ -609,7 +649,7 @@ index f9bcc24..c03775b 100644
    }
  }
  struct CarriedTexture {
-@@ -1652,14 +1803,16 @@ struct CarriedTexture {
+@@ -1652,14 +1837,16 @@ struct CarriedTexture {
  // The frame's carried textures, and the touches forgotten for the next.
  std::vector<CarriedTexture> TakeCarried() {
    std::vector<CarriedTexture> carried;
@@ -629,7 +669,7 @@ index f9bcc24..c03775b 100644
      logged = carried.size();
      std::string list;
      for (auto& c : carried) {
-@@ -2004,11 +2157,23 @@ class QueuedCommandList final : public RenderCommandList {
+@@ -2004,11 +2191,23 @@ class QueuedCommandList final : public RenderCommandList {
      std::array<uint8_t, PUSH_CONSTANT_SIZE> bytes{};
      size = uint32_t(std::min<size_t>(size ? size : PUSH_CONSTANT_SIZE, bytes.size()));
      std::memcpy(bytes.data(), data, size);
@@ -654,7 +694,7 @@ index f9bcc24..c03775b 100644
            l->setGraphicsPushConstants(range, (*g_replayConstants)[tag].data(), offset, size);
          } else {
            l->setGraphicsPushConstants(range, bytes.data(), offset, size);
-@@ -2656,6 +2821,9 @@ void ReclaimSlot(uint32_t slot) {
+@@ -2656,6 +2855,9 @@ void ReclaimSlot(uint32_t slot) {
    }
    g_garbage[slot].clear();
    g_frameLogs[slot].Clear();
@@ -664,7 +704,7 @@ index f9bcc24..c03775b 100644
  }
  
  // The images a frame may hold at once (its pictures and its own) before any
-@@ -2721,14 +2889,16 @@ RenderCommandList* CommandList() {
+@@ -2721,14 +2923,16 @@ RenderCommandList* CommandList() {
      }
      WaitForFrame(g_frame);
      ReadGpuTiming(g_frame);
@@ -682,7 +722,7 @@ index f9bcc24..c03775b 100644
        });
      } else {
        g_commandLists[g_frame]->begin();
-@@ -2834,12 +3004,15 @@ HostTexture* GetSurface(uint32_t surface, bool depth) {
+@@ -2834,12 +3038,15 @@ HostTexture* GetSurface(uint32_t surface, bool depth) {
        const char* v = std::getenv("NG2_SCALE_REFLECTION");
        return !(v && *v == '0');
      }();
@@ -704,7 +744,7 @@ index f9bcc24..c03775b 100644
      host->samples = SampleCount(key.msaa);
      host->format = depth ? RenderFormat::D32_FLOAT_S8_UINT : ColorTargetFormat(guestFormat);
      RenderTextureDesc desc = RenderTextureDesc::Texture2D(
-@@ -2852,7 +3025,7 @@ HostTexture* GetSurface(uint32_t surface, bool depth) {
+@@ -2852,7 +3059,7 @@ HostTexture* GetSurface(uint32_t surface, bool depth) {
        // entry left: the render scale's rebuild walks them. Logged once per
        // size and scale: each draw asks again.)
        static std::set<uint64_t> failed;
@@ -713,7 +753,7 @@ index f9bcc24..c03775b 100644
        if (failedScale != host->scale) {
          failed.clear(), failedScale = host->scale;
        }
-@@ -2862,9 +3035,9 @@ HostTexture* GetSurface(uint32_t surface, bool depth) {
+@@ -2862,9 +3069,9 @@ HostTexture* GetSurface(uint32_t surface, bool depth) {
        g_surfaces.erase(key);
        return nullptr;
      }
@@ -725,7 +765,7 @@ index f9bcc24..c03775b 100644
      slot = std::move(host);
    }
    // 2_10_10_10_FLOAT and its 16_16_16_16 view hold 7e3 color (ResolveByDraw).
-@@ -2928,7 +3101,7 @@ uint64_t ResolvedKey(uint32_t address, const xenos::xe_gpu_texture_fetch_t& fetc
+@@ -2928,7 +3135,7 @@ uint64_t ResolvedKey(uint32_t address, const xenos::xe_gpu_texture_fetch_t& fetc
  uint64_t ResolvedMemoryHash(uint32_t address, uint32_t size);
  
  HostTexture* GetResolveDestination(uint32_t address, const xenos::xe_gpu_texture_fetch_t& fetch,
@@ -734,7 +774,7 @@ index f9bcc24..c03775b 100644
    RenderFormat format = ResolveTextureFormat(fetch.format);
    if (format == RenderFormat::UNKNOWN) {
      return nullptr;
-@@ -2941,9 +3114,7 @@ HostTexture* GetResolveDestination(uint32_t address, const xenos::xe_gpu_texture
+@@ -2941,9 +3148,7 @@ HostTexture* GetResolveDestination(uint32_t address, const xenos::xe_gpu_texture
    }
    if (!slot) {
      auto host = std::make_unique<HostTexture>();
@@ -745,7 +785,7 @@ index f9bcc24..c03775b 100644
      host->format = format;
      host->texture = g_device->createTexture(RenderTextureDesc::Texture2D(
          host->width, host->height, 1, format, RenderTextureFlag::RENDER_TARGET));
-@@ -2951,7 +3122,7 @@ HostTexture* GetResolveDestination(uint32_t address, const xenos::xe_gpu_texture
+@@ -2951,7 +3156,7 @@ HostTexture* GetResolveDestination(uint32_t address, const xenos::xe_gpu_texture
        // (once per size until the render scale changes: a failure each resolve
        // would flood the log and retry the allocation thousands of times)
        static std::set<uint64_t> failed;
@@ -754,7 +794,7 @@ index f9bcc24..c03775b 100644
        if (failedScale != scale) {
          failed.clear(), failedScale = scale;
        }
-@@ -3358,7 +3529,7 @@ void SyncGuestMemory(uint32_t address, uint32_t size, bool always = false, bool
+@@ -3358,7 +3563,7 @@ void SyncGuestMemory(uint32_t address, uint32_t size, bool always = false, bool
    if (g_prologueMode) {
      // (a bone palette with interpolation: in the frame's commands, where the
      // pictures between put their own in its place)
@@ -763,7 +803,7 @@ index f9bcc24..c03775b 100644
      if (g_frameReadKeys.insert((uint64_t(address) << 32) | size).second) {
        g_frameReads.push_back({address, size});
      }
-@@ -3374,7 +3545,7 @@ void SyncGuestMemory(uint32_t address, uint32_t size, bool always = false, bool
+@@ -3374,7 +3579,7 @@ void SyncGuestMemory(uint32_t address, uint32_t size, bool always = false, bool
      if (range.lateFrame != g_frameCount) {
        range.lateFrame = g_frameCount;
        Upload upload = AllocateCopySource(size, 16);
@@ -772,7 +812,7 @@ index f9bcc24..c03775b 100644
        RecordGuestMemoryCopy(address, upload, size, inOrder);
        g_copyTag = -1;
        g_frameRanges.push_back({address, size, &range, upload.data});
-@@ -4289,10 +4460,10 @@ uint32_t AdjustBloom(const xenos::xe_gpu_texture_fetch_t& fetch, uint32_t descri
+@@ -4289,10 +4494,10 @@ uint32_t AdjustBloom(const xenos::xe_gpu_texture_fetch_t& fetch, uint32_t descri
    commandList->setScissors(&scissor, 1);
    commandList->drawInstanced(3, 1, 0, 0);
    Transition(*dest, RenderTextureLayout::SHADER_READ);
@@ -785,7 +825,7 @@ index f9bcc24..c03775b 100644
    bool oneD = fetch.dimension == xenos::DataDimension::k1D;
    if (!oneD && fetch.dimension != xenos::DataDimension::k2DOrStacked) {
      ReportUnsupportedTexture("3D or cube", fetch);
-@@ -4308,12 +4479,14 @@ uint32_t LookUpTexture(const xenos::xe_gpu_texture_fetch_t& fetch) {
+@@ -4308,12 +4513,14 @@ uint32_t LookUpTexture(const xenos::xe_gpu_texture_fetch_t& fetch) {
          it != g_resolvedTextures.end()) {
        NoteCarriedRead(it->second.get());
        Transition(*it->second, RenderTextureLayout::SHADER_READ);
@@ -802,7 +842,7 @@ index f9bcc24..c03775b 100644
      }
    }
  
-@@ -4412,7 +4585,11 @@ struct FetchKey {
+@@ -4412,7 +4619,11 @@ struct FetchKey {
  struct FetchKeyHash {
    size_t operator()(const FetchKey& key) const { return XXH3_64bits(key.dwords, sizeof(key.dwords)); }
  };
@@ -815,7 +855,7 @@ index f9bcc24..c03775b 100644
  // The memo's keys by base address, for a resolve's (each list is the frame's
  // it's stamped with: older ones are empty).
  struct FrameTextureKeys {
-@@ -4433,7 +4610,7 @@ void ForgetFrameTextures(uint32_t base) {
+@@ -4433,7 +4644,7 @@ void ForgetFrameTextures(uint32_t base) {
    it->second.keys.clear();
  }
  
@@ -824,7 +864,7 @@ index f9bcc24..c03775b 100644
    StageTimer timer(Stage::kTexture);
    if (g_frameTexturesFrame != g_frameCount) {
      g_frameTexturesFrame = g_frameCount;
-@@ -4441,9 +4618,9 @@ uint32_t GetTexture(const xenos::xe_gpu_texture_fetch_t& fetch) {
+@@ -4441,9 +4652,9 @@ uint32_t GetTexture(const xenos::xe_gpu_texture_fetch_t& fetch) {
    }
    FetchKey key;
    std::memcpy(key.dwords, &fetch.dword_0, sizeof(key.dwords));
@@ -836,7 +876,7 @@ index f9bcc24..c03775b 100644
      FrameTextureKeys& byBase = g_frameTexturesByBase[uint32_t(fetch.base_address) << 12];
      if (byBase.frame != g_frameCount) {
        byBase.frame = g_frameCount;
-@@ -4567,32 +4744,6 @@ uint32_t ElementFlags(uint32_t declType) {
+@@ -4567,32 +4778,6 @@ uint32_t ElementFlags(uint32_t declType) {
  // D3DRS_SCISSORTESTENABLE, and the rect (left, top, right, bottom).
  constexpr uint32_t kScissorEnable = 11848, kScissorRect = 12668;
  
@@ -869,7 +909,7 @@ index f9bcc24..c03775b 100644
  // Pipeline state that varies per draw (hashed into the pipeline key).
  // The depth bias of a draw (PA_SU_POLY_OFFSET_*) in Vulkan's terms, picked
  // as Xenia does (draw_util::GetPreferredFacePolygonOffset): one bias for the
-@@ -4600,7 +4751,7 @@ static_assert(offsetof(SharedConstants, debugColor) == 1744);
+@@ -4600,7 +4785,7 @@ static_assert(offsetof(SharedConstants, debugColor) == 1744);
  // is in depth units, about 2^-24 each on the host's float buffer near 1; the
  // scale is in 1/16 subpixels.
  void PolygonOffset(uint32_t device, reg::PA_SU_SC_MODE_CNTL mode, uint32_t primitive,
@@ -878,7 +918,7 @@ index f9bcc24..c03775b 100644
    float scale = 0.0f, offset = 0.0f;
    auto type = xenos::PrimitiveType(primitive);
    bool polygonal = type != xenos::PrimitiveType::kPointList &&
-@@ -4641,7 +4792,7 @@ struct PipelineKey {
+@@ -4641,7 +4826,7 @@ struct PipelineKey {
    uint32_t depthControl;
    uint32_t stencilMasks;
    uint32_t cull;
@@ -887,7 +927,7 @@ index f9bcc24..c03775b 100644
    uint32_t alphaToCoverage;
    float depthBias;  // host units (PolygonOffset)
    float slopeDepthBias;
-@@ -4785,7 +4936,7 @@ std::unique_ptr<RenderPipeline> MakePipeline(const PipelineKey& key, RenderShade
+@@ -4785,7 +4970,7 @@ std::unique_ptr<RenderPipeline> MakePipeline(const PipelineKey& key, RenderShade
    }
    desc.multisampling.sampleCount = RenderSampleCounts(key.samples);
    desc.alphaToCoverageEnabled = key.alphaToCoverage != 0;
@@ -896,7 +936,7 @@ index f9bcc24..c03775b 100644
    desc.specConstants = &specConstant;
    desc.specConstantsCount = 1;
    static const bool statistics = std::getenv("NG2_PIPELINE_STATS") != nullptr;
-@@ -5094,6 +5245,7 @@ struct DrawRecord {
+@@ -5094,6 +5279,7 @@ struct DrawRecord {
    uint32_t drawCount = 0;
    uint32_t startVertex = 0;
    uint64_t vertexShader = 0, pixelShader = 0;  // hashes, for NG2_PROFILE=2
@@ -904,7 +944,7 @@ index f9bcc24..c03775b 100644
    int32_t interpIndex = -1;  // in g_interp.current (NG2_INTERP)
  };
  
-@@ -5199,9 +5351,10 @@ void SubmitDraw(DrawRecord& record) {
+@@ -5199,9 +5385,10 @@ void SubmitDraw(DrawRecord& record) {
    commandList->setGraphicsDescriptorSet(g_textureDescriptorSet.get(), 2);
    commandList->setGraphicsDescriptorSet(g_samplerDescriptorSet.get(), 3);
    NoteInterpDraw(record.interpIndex, record.pushConstants);
@@ -917,7 +957,7 @@ index f9bcc24..c03775b 100644
    // Plume gives a pipeline one viewport per color target.
    RenderViewport viewports[4];
    RenderRect scissors[4];
-@@ -5467,7 +5620,8 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
+@@ -5467,7 +5654,8 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
      for (uint32_t i = 0; i < 6; i++) {
        dwords[i] = guest::Load32(device + 0x480 + slot * 24 + i * 4);
      }
@@ -927,7 +967,7 @@ index f9bcc24..c03775b 100644
      if (slot == 0 && fetch.format == xenos::TextureFormat::k_8) {
        indexBase = uint32_t(fetch.base_address) << 12;
        indexWidth = fetch.size_2d.width + 1, indexHeight = fetch.size_2d.height + 1;
-@@ -5506,6 +5660,10 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
+@@ -5506,6 +5694,10 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
                    uint32_t(fetch.mag_filter), uint32_t(fetch.mip_filter), descriptor);
      }
      if (descriptor) {
@@ -938,7 +978,7 @@ index f9bcc24..c03775b 100644
        shared.textureIndices[0][slot] = descriptor;  // 2D
        shared.textureIndices[3][slot] = descriptor;  // 1D (sampled as Nx1 2D)
        shared.samplerIndices[slot] =
-@@ -5586,7 +5744,7 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
+@@ -5586,7 +5778,7 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
    // Which mesh this is (NG2_INTERP): its vertex and index data and range, the
    // same a frame on whatever the camera did (0: inline data, not known).
    uint64_t interpMesh = 0, interpMeshAlt = 0;
@@ -947,7 +987,7 @@ index f9bcc24..c03775b 100644
      interpMesh = (uint64_t(startVertex) << 32 | count) * 0x9E3779B97F4A7C15ull ^ startIndex;
      if (indexed) {
        if (uint32_t indexBuffer = guest::Load32(device + 0x308C)) {
-@@ -5626,8 +5784,9 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
+@@ -5626,8 +5818,9 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
    float targetHeight = float(sizeSource->height);
    // The guest's viewport is in guest pixels; the target has scale host
    // pixels for each.
@@ -959,7 +999,7 @@ index f9bcc24..c03775b 100644
    // D3D's pixel centers (PA_SU_VTX_CNTL.pix_center 0) are at integer
    // coordinates: shift everything by half a guest pixel, as Xenia does, or
    // full-screen passes sample between texels and blurs drift.
-@@ -5639,10 +5798,10 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
+@@ -5639,10 +5832,10 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
                          : 0.0f;
    RenderViewport viewport(0.0f, 0.0f, targetWidth, targetHeight, 0.0f, 1.0f);
    if (vte.vport_x_scale_ena) {
@@ -974,7 +1014,7 @@ index f9bcc24..c03775b 100644
      float zScale = RegisterFloat(device, 0x2113), zOffset = RegisterFloat(device, 0x2114);
      viewport = RenderViewport(xOffset - std::fabs(xScale), yOffset - std::fabs(yScale),
                                2.0f * std::fabs(xScale), 2.0f * std::fabs(yScale),
-@@ -5659,13 +5818,13 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
+@@ -5659,13 +5852,13 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
      // Xenia's ndc_offset. A host pixel is 1/|scale| in NDC; y is negated by
      // the shaders' -fvk-invert-y after this transform.
      if (xScale != 0.0f && yScale != 0.0f) {
@@ -992,7 +1032,7 @@ index f9bcc24..c03775b 100644
      shared.ndcTransform[2] = -1.0f + halfPixel * shared.ndcTransform[0];
      shared.ndcTransform[3] = 1.0f + halfPixel * shared.ndcTransform[1];
    }
-@@ -5702,7 +5861,7 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
+@@ -5702,7 +5895,7 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
      copyConstants(psConstants.data, psSource, ps->entry->floatConstantMask, 224);
    }
    int32_t interpIndex = -1;
@@ -1001,7 +1041,7 @@ index f9bcc24..c03775b 100644
      const HostTexture* shape = target ? target : depth;
      uint64_t group = vs->entry->hash * 0x9E3779B97F4A7C15ull ^ (ps ? ps->entry->hash : 0) * 31 ^
                       (uint64_t(shape->width) << 40) ^ (uint64_t(shape->height) << 16) ^
-@@ -5710,6 +5869,7 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
+@@ -5710,6 +5903,7 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
      interpIndex = CaptureInterpDraw(group, vsSource, vs->entry->floatConstantMask, ps ? psSource : nullptr,
                                      ps ? &ps->entry->floatConstantMask : nullptr);
      InterpDraw& captured = InterpCaptured(interpIndex);
@@ -1009,7 +1049,7 @@ index f9bcc24..c03775b 100644
      captured.boneAddress = interpBoneAddress;
      captured.boneSize = interpBoneSize;
      captured.mesh = interpMesh;
-@@ -5889,8 +6049,14 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
+@@ -5889,8 +6083,14 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
    key.stencilMasks = Register(device, 0x210D);
    key.cull = mode.value & 0x7;
    key.clipDisabled = (Register(device, 0x2204) >> 16) & 1;  // PA_CL_CLIP_CNTL.clip_disable
@@ -1026,7 +1066,7 @@ index f9bcc24..c03775b 100644
    key.alphaToCoverage = ps && colorControl.alpha_to_mask_enable;  // needs a fragment shader
    // =all colors the skinned draws only (bones in fetch slot 94): other
    // shaders include full-screen passes that would cover them.
-@@ -5908,7 +6074,8 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
+@@ -5908,7 +6108,8 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
        }()) {
      key.pixelShader = 0;  // the debug shader's pipelines
      pixelShader = g_debugShader.get();
@@ -1036,7 +1076,7 @@ index f9bcc24..c03775b 100644
    }
    // NG2_DEBUG_SKIP=<vs hash prefix | ps:<ps hash prefix>>[:<count>],...: those draws aren't made (to
    // find what a picture is made of); NG2_DEBUG_SKIP_BLINK=1: only 3 s of every 6.
-@@ -6034,18 +6201,81 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
+@@ -6034,18 +6235,81 @@ void Draw(uint32_t device, uint32_t primitive, uint32_t startVertex, uint32_t co
    // The game's scissor (D3D's SetScissorRect, while D3DRS_SCISSORTESTENABLE
    // is set) in guest pixels: the HUD clips gauges with it.
    if (guest::Load32(device + kScissorEnable)) {
@@ -1124,7 +1164,7 @@ index f9bcc24..c03775b 100644
    record.indexed = indexed;
    record.indexView = indexView;
    record.drawCount = drawCount;
-@@ -6383,7 +6613,265 @@ void WriteInterpShots() {
+@@ -6383,7 +6647,298 @@ void WriteInterpShots() {
    g_interpShots.clear();
  }
  
@@ -1250,7 +1290,7 @@ index f9bcc24..c03775b 100644
 +
 +template<class Submit>
 +void PresentStereo(RenderCommandList* original, uint32_t frame, uint32_t descriptor, uint32_t gamma,
-+                   float aspect, uint32_t menu, bool movie, PictureLayouts& layouts, const std::vector<CarriedTexture>& carried,
++                   float aspect, uint32_t menu, bool movie, VrGuestCadence guestTick, PictureLayouts& layouts, const std::vector<CarriedTexture>& carried,
 +                   bool prologue, uint32_t presentMark, uint32_t endMark, Submit& submit, const InterpFrames* motion) {
 +  bool submitted=false;
 +  auto finishOriginal=[&] {
@@ -1276,69 +1316,92 @@ index f9bcc24..c03775b 100644
 +  };
 +  static uint32_t previousMenu = 0;
 +  if (menu != previousMenu) {
-+    REXLOG_INFO("VR: menu groups {} (inventory=1 pause=2 title=4), panel width {:.1f} degrees",
++    REXLOG_INFO("VR: menu groups {} (inventory=1 pause=2 title=4 continue=8), panel width {:.1f} degrees",
 +                menu, menu ? 114.59156f * std::atan(panelTangent()) : 0.0f);
 +    previousMenu = menu;
 +  }
-+  // Schedule display frames on the headset's clock. At 90 Hz this alternates
-+  // one and two *complete pairs* per tick. At 120 Hz each tick gets two pairs.
-+  static double credit=0;
-+  const auto period=vr::PeriodNs();
-+  double cadence=period>0 ? std::clamp(1e9/(60.0*period),1.0,2.0) : 1.0;
-+  const auto pairWork=g_pairWorkNs.load(std::memory_order_relaxed);
-+  // Keep the game stepping at 60 when an extra pair would overrun the
-+  // simulation tick. Image size, antialiasing and both views stay intact.
-+  if (!flat && pairWork>0) cadence=std::min(cadence,std::clamp(16.4e6/pairWork,1.0,2.0));
-+  credit+=cadence;
-+  const int pairs=std::min(2,int(credit+0.00001));
-+  credit-=pairs;
-+  if (!flat) g_stereoSlots[frame].timedPairs=unsigned(pairs);
++  const auto period = vr::PeriodNs();
++  const auto pairWork = g_pairWorkNs.load(std::memory_order_relaxed);
++  const bool explicitHalfRate = guestTick.requestedVblanks == 2;
++  // A pair costing slightly over 8.33 ms still fits three times inside
++  // a 30 Hz scene tick. Admit that case and let the GPU budget below
++  // choose between three and four, avoiding the cliff from 120 to 60.
++  constexpr double kGpuNsPerVblank = 16.4e6;
++  const bool inferredHalfRate = !explicitHalfRate && guestTick.measuredHalfRate &&
++      (flat || (pairWork > 0 && pairWork <= (2 * kGpuNsPerVblank) / 3));
++  const int vblanks = explicitHalfRate || inferredHalfRate ? 2 : 1;
++  const int limit = 2 * vblanks;
++  double cadence = period > 0 ? std::clamp(1e9*vblanks/(60.0*period), 1.0, double(limit)) : 1.0;
++  if (!flat && pairWork > 0)
++    cadence = std::min(cadence, std::clamp(kGpuNsPerVblank*vblanks/pairWork, 1.0, double(limit)));
++  static double credit = 0;
++  credit += cadence;
++  const int pairs = std::min(limit, int(credit + 0.00001));
++  credit -= pairs;
++
++  // If the guest's next tick has already arrived, a scripted 60 Hz scene may
++  // have resumed or our replays may be holding up the game. Finish this pair
++  // with the original list and its fence instead of building up a backlog.
++  auto finalPair = [&](int pair) {
++    return pair + 1 == pairs || (inferredHalfRate && pair >= 1 &&
++           g_latestVrSwapNs.load(std::memory_order_relaxed) > guestTick.swapNs);
++  };
 +  layouts.NoteEnd(); // the original has already been recorded on this thread
 +
-+  static uint64_t tick=0;
-+  if (++tick%120==0) {
-+    REXLOG_INFO("VR: simulation tick {}, {} perspective draws, {} display pair(s), eye {}x{}, GPU {:.2f} ms/pair",
-+                tick, g_stereoDraws[frame].size(), pairs, eyes[0].width,eyes[0].height, double(pairWork)/1e6);
-+  }
++  const auto drawCount = g_stereoDraws[frame].size();
++  unsigned completed = 0;
++  auto report = [&] {
++    static uint64_t tick = 0;
++    if (++tick % 120 == 0) {
++      REXLOG_INFO("VR: simulation tick {}, {} perspective draws, {} display pair(s), eye {}x{}, GPU {:.2f} ms/pair"
++                  ", planned {}, guest limiter {}, script {}, inferred 30 Hz {}",
++                  tick, drawCount, completed, eyes[0].width, eyes[0].height,
++                  double(pairWork)/1e6, pairs, guestTick.requestedVblanks, guestTick.scripted, inferredHalfRate);
++    }
++  };
 +  if (flat) {
-+    // Menus and prerendered movies are planar. Render their content once,
-+    // then scan it into both independently projected eye rectangles.
-+    float width = panelTangent();
-+    ScanEye(frame,0,eyes[0],original,descriptor,gamma,aspect,width);
-+    ScanEye(frame,1,eyes[1],original,descriptor,gamma,aspect,width);
-+    if (pairs==1) {
-+      finishOriginal();
-+      vr::EndFrame();
-+      return;
++    for (int pair = 0; pair < pairs; ++pair) {
++      RenderCommandList* list = original;
++      bool show = true;
++      if (pair) {
++        auto& refresh = g_stereoSlots[frame].replay[pair-1];
++        if (!refresh) refresh = g_queue->createCommandList();
++        list = refresh.get();
++        list->begin();
++        show = vr::BeginFrame(eyes);
++      }
++      if (show) {
++        const float width = panelTangent();
++        ScanEye(frame,0,eyes[0],list,descriptor,gamma,aspect,width);
++        ScanEye(frame,1,eyes[1],list,descriptor,gamma,aspect,width);
++      }
++      if (!pair) {
++        WriteGpuMark(list,frame,presentMark);
++        WriteGpuMark(list,frame,endMark);
++        EndStereoTiming(list,frame,0);
++      }
++      list->end();
++      const bool last = !show || finalPair(pair);
++      if (last) {
++        submit(list,nullptr,0,nullptr,0);
++      } else {
++        const RenderCommandList* lists[] = {list};
++        g_queue->executeCommandLists(lists,1);
++      }
++      if (show && vr::EndFrame()) ++completed;
++      if (last) break;
 +    }
-+    WriteGpuMark(original,frame,presentMark);
-+    WriteGpuMark(original,frame,endMark);
-+    EndStereoTiming(original,frame,0);
-+    original->end();
-+    const RenderCommandList* lists[]={original};
-+    g_queue->executeCommandLists(lists,1);
-+    vr::EndFrame();
-+    auto& refresh=g_stereoSlots[frame].replay[0];
-+    if (!refresh) refresh=g_queue->createCommandList();
-+    refresh->begin();
-+    bool show=vr::BeginFrame(eyes);
-+    if (show) {
-+      width = panelTangent();
-+      ScanEye(frame,0,eyes[0],refresh.get(),descriptor,gamma,aspect,width);
-+      ScanEye(frame,1,eyes[1],refresh.get(),descriptor,gamma,aspect,width);
-+    }
-+    refresh->end();
-+    submit(refresh.get(),nullptr,0,nullptr,0);
-+    if (show) vr::EndFrame();
++    report();
 +    return;
 +  }
 +  int replayIndex=0;
 +  std::vector<std::array<uint64_t,3>> constants;
 +  for (int pair=0;pair<pairs;pair++) {
 +    if (pair && !vr::BeginFrame(eyes)) break;
++    const bool finishing = finalPair(pair);
 +    const InterpFrames* midpoint = pair == 0 && pairs == 2 && motion && !motion->phases.empty() ? motion : nullptr;
 +    for (uint32_t i=0;i<2;i++) {
-+      const bool last=pair==pairs-1 && i==1;
++      const bool last=finishing && i==1;
 +      RenderCommandList* list=original;
 +      if (!last) {
 +        auto& replay=g_stereoSlots[frame].replay[replayIndex++];
@@ -1363,6 +1426,10 @@ index f9bcc24..c03775b 100644
 +      }
 +      ScanEye(frame,i,eyes[i],list,descriptor,gamma,aspect,0);
 +      if (last) {
++        // Publish before the fence can signal. The GPU did the work even if
++        // the runtime subsequently rejects the display submission.
++        auto& slot = g_stereoSlots[frame];
++        if (slot.timedLists == 2u*unsigned(pair+1)) slot.timedPairs = unsigned(pair+1);
 +        finishOriginal();
 +      } else {
 +        RestoreCarried(list,carried);
@@ -1374,6 +1441,7 @@ index f9bcc24..c03775b 100644
 +      }
 +    }
 +    const bool presented = vr::EndFrame();
++    if (presented) ++completed;
 +    if (presented && VrMotionEnabled()) {
 +      static uint64_t completePairs = 0, movingMidpoints = 0;
 +      ++completePairs;
@@ -1382,16 +1450,21 @@ index f9bcc24..c03775b 100644
 +        REXLOG_INFO("VR: {} submitted scene pairs, {} with interpolated game motion",
 +                    completePairs, movingMidpoints);
 +    }
++    if (finishing) break;
 +  }
-+  if (!submitted) { layouts.AtEnd(); finishOriginal(); }
++  if (!submitted) {
++    layouts.AtEnd();
++    finishOriginal();
++  }
++  report();
 +}
 +
 +
-+void Present(HostTexture* frontBuffer, uint32_t menu) {
++void Present(HostTexture* frontBuffer, uint32_t menu, VrGuestCadence guestTick) {
    StageTimer timer(Stage::kPresent);
    {
      static uint32_t lastTicks = 0;
-@@ -6468,7 +6956,8 @@ void Present(HostTexture* frontBuffer) {
+@@ -6468,7 +7023,8 @@ void Present(HostTexture* frontBuffer) {
    if (frontBuffer) {
      Transition(*frontBuffer, RenderTextureLayout::SHADER_READ);
    }
@@ -1401,7 +1474,7 @@ index f9bcc24..c03775b 100644
    uint32_t sourceDescriptor = source ? source->descriptor : 0;
    float aspect = source && source == movie ? float(movie->width) / float(movie->height)
                                             : ng2::aspect::Aspect();
-@@ -6483,8 +6972,10 @@ void Present(HostTexture* frontBuffer) {
+@@ -6483,8 +7039,10 @@ void Present(HostTexture* frontBuffer) {
    const bool interpWanted = source == frontBuffer && sourceDescriptor;
    std::vector<CarriedTexture> carried;
    PictureLayouts layouts;
@@ -1413,7 +1486,7 @@ index f9bcc24..c03775b 100644
      carried = TakeCarried();
      layouts.Take();
    }
-@@ -6504,7 +6995,7 @@ void Present(HostTexture* frontBuffer) {
+@@ -6504,7 +7062,7 @@ void Present(HostTexture* frontBuffer) {
      list->end();
    }
    // The frame's submit: the prologue first, once.
@@ -1422,12 +1495,12 @@ index f9bcc24..c03775b 100644
                                    uint32_t waitCount, RenderCommandSemaphore** signals,
                                    uint32_t signalCount) mutable {
      const RenderCommandList* lists[2] = {g_prologueLists[frame].get(), list};
-@@ -6567,6 +7058,12 @@ void Present(HostTexture* frontBuffer) {
+@@ -6567,6 +7125,12 @@ void Present(HostTexture* frontBuffer) {
      if (!interpWanted) {
        interp.reset();
      }
 +    if (vr::Requested()) {
-+      PresentStereo(list, frame, sourceDescriptor, gamma, aspect, menu, movieSelected, layouts, carried, prologue,
++      PresentStereo(list, frame, sourceDescriptor, gamma, aspect, menu, movieSelected, guestTick, layouts, carried, prologue,
 +                    presentMark, endMark, submit, interp.get());
 +      FrameSubmitted();
 +      return;
@@ -1435,7 +1508,7 @@ index f9bcc24..c03775b 100644
      static int32_t loggedMode = -1;
      // NG2_INTERP: the presenter shows a picture each refresh itself; mailbox
      // presents don't block (a FIFO present in full screen may wait for the
-@@ -7215,8 +7712,8 @@ void CreatePipelines() {
+@@ -7215,8 +7779,8 @@ void CreatePipelines() {
    layoutBuilder.addDescriptorSet(textureSetBuilder);
    layoutBuilder.addDescriptorSet(textureSetBuilder);
    layoutBuilder.addDescriptorSet(samplerSetBuilder);
@@ -1446,7 +1519,7 @@ index f9bcc24..c03775b 100644
    layoutBuilder.end();
    g_pipelineLayout = layoutBuilder.create(g_device.get());
  
-@@ -7285,6 +7782,11 @@ void CreatePipelines() {
+@@ -7285,6 +7849,11 @@ void CreatePipelines() {
    desc.renderTargetBlend[0] = RenderBlendDesc::Copy();
    desc.renderTargetCount = 1;
    g_presentPipeline = g_device->createGraphicsPipeline(desc);
@@ -1458,7 +1531,7 @@ index f9bcc24..c03775b 100644
  
    g_rectListShader = CreateShader(g_rect_list_gs, g_rect_list_gs_size);
    g_copyShader = CreateShader(g_copy_ps, g_copy_ps_size);
-@@ -7689,14 +8191,27 @@ int64_t DisplayClockNow() {
+@@ -7689,14 +8258,27 @@ int64_t DisplayClockNow() {
  
  bool CreateHostDevice() {
    std::lock_guard lock(g_mutex);
@@ -1488,7 +1561,7 @@ index f9bcc24..c03775b 100644
    if (!g_interface) {
      REXLOG_ERROR("video: Vulkan is not available");
      return false;
-@@ -7717,6 +8232,25 @@ bool CreateHostDevice() {
+@@ -7717,6 +8299,25 @@ bool CreateHostDevice() {
    }
  
    g_queue = g_device->createCommandQueue(RenderCommandListType::DIRECT);
@@ -1514,7 +1587,7 @@ index f9bcc24..c03775b 100644
    for (size_t i = 0; i < NUM_FRAMES; i++) {
      g_commandLists[i] = g_queue->createCommandList();
      g_prologueLists[i] = g_queue->createCommandList();
-@@ -7744,7 +8278,7 @@ bool CreateHostDevice() {
+@@ -7744,7 +8345,7 @@ bool CreateHostDevice() {
                : g_device->getCapabilities().presentTiming ? (timing ? "not offered by the surface" : "off")
                                                            : "not offered by the device");
    SetInterpPictureCap();
@@ -1523,7 +1596,7 @@ index f9bcc24..c03775b 100644
    // NG2_TEST_DXGI_CLOCK=1 (Windows): the DXGI display clock even with present_wait.
    static const bool forceDxgi = [] {
  #if defined(_WIN32)
-@@ -7754,7 +8288,7 @@ bool CreateHostDevice() {
+@@ -7754,7 +8355,7 @@ bool CreateHostDevice() {
      return false;
  #endif
    }();
@@ -1532,7 +1605,7 @@ index f9bcc24..c03775b 100644
      g_displayRun.store(true);
      g_displayThread = new std::thread([] {
  #if defined(__linux__)
-@@ -7764,7 +8298,7 @@ bool CreateHostDevice() {
+@@ -7764,7 +8365,7 @@ bool CreateHostDevice() {
      });
    }
  #if defined(_WIN32)
@@ -1541,7 +1614,7 @@ index f9bcc24..c03775b 100644
      // (no present_wait, as on AMD's Windows driver: the monitor's vblanks from DXGI)
      g_displayRun.store(true);
      if (StartWindowsDisplayClock(renderWindow, &g_displayRun, SteadyNs, ReportWindowsVblank)) {
-@@ -7864,7 +8398,7 @@ struct ResolveReadbackItem {
+@@ -7864,7 +8465,7 @@ struct ResolveReadbackItem {
    xenos::xe_gpu_texture_fetch_t fetch{};
    TextureFormatInfo info;
    uint32_t width = 0, height = 0;  // guest texels
@@ -1550,7 +1623,7 @@ index f9bcc24..c03775b 100644
    uint32_t rowWidth = 0;  // host texels a row of the readback spans
    RenderFormat format = RenderFormat::UNKNOWN;
    const RenderBuffer* buffer = nullptr;
-@@ -7948,23 +8482,30 @@ uint16_t FloatToHalf(float f) {
+@@ -7948,23 +8549,30 @@ uint16_t FloatToHalf(float f) {
  // One guest texel's bytes (before the endian swap) from its host texels.
  void CombineReadbackTexels(const ResolveReadbackItem& item, const uint8_t* data, uint32_t x,
                             uint32_t y, uint8_t* out) {
@@ -1587,7 +1660,7 @@ index f9bcc24..c03775b 100644
            for (uint32_t c = 0; c < bytes / 4; c++) {
              float v;
              std::memcpy(&v, texel + c * 4, 4);
-@@ -7979,9 +8520,9 @@ void CombineReadbackTexels(const ResolveReadbackItem& item, const uint8_t* data,
+@@ -7979,9 +8587,9 @@ void CombineReadbackTexels(const ResolveReadbackItem& item, const uint8_t* data,
      case RenderFormat::R16G16_FLOAT:
      case RenderFormat::R16G16B16A16_FLOAT: {
        float sum[4] = {};
@@ -1600,7 +1673,7 @@ index f9bcc24..c03775b 100644
            for (uint32_t c = 0; c < bytes / 2; c++) {
              uint16_t h;
              std::memcpy(&h, texel + c * 2, 2);
-@@ -8000,9 +8541,9 @@ void CombineReadbackTexels(const ResolveReadbackItem& item, const uint8_t* data,
+@@ -8000,9 +8608,9 @@ void CombineReadbackTexels(const ResolveReadbackItem& item, const uint8_t* data,
      case RenderFormat::R8G8B8A8_UNORM: {
        for (uint32_t c = 0; c < bytes; c++) {
          uint32_t sum = 0;
@@ -1613,7 +1686,7 @@ index f9bcc24..c03775b 100644
            }
          }
          out[c] = uint8_t((sum + count / 2) / count);
-@@ -8014,10 +8555,10 @@ void CombineReadbackTexels(const ResolveReadbackItem& item, const uint8_t* data,
+@@ -8014,10 +8622,10 @@ void CombineReadbackTexels(const ResolveReadbackItem& item, const uint8_t* data,
      case RenderFormat::R16G16B16A16_UNORM: {
        for (uint32_t c = 0; c < bytes / 2; c++) {
          uint32_t sum = 0;
@@ -1627,7 +1700,7 @@ index f9bcc24..c03775b 100644
              sum += v;
            }
          }
-@@ -8027,7 +8568,7 @@ void CombineReadbackTexels(const ResolveReadbackItem& item, const uint8_t* data,
+@@ -8027,7 +8635,7 @@ void CombineReadbackTexels(const ResolveReadbackItem& item, const uint8_t* data,
        return;
      }
      default:
@@ -1636,7 +1709,7 @@ index f9bcc24..c03775b 100644
        return;
    }
  }
-@@ -8036,10 +8577,10 @@ void CombineReadbackTexels(const ResolveReadbackItem& item, const uint8_t* data,
+@@ -8036,10 +8644,10 @@ void CombineReadbackTexels(const ResolveReadbackItem& item, const uint8_t* data,
  // buffer, to be written into guest memory when the frame is done.
  void QueueResolveReadback(uint32_t address, const xenos::xe_gpu_texture_fetch_t& fetch,
                            HostTexture& dest) {
@@ -1649,7 +1722,7 @@ index f9bcc24..c03775b 100644
    // An F7 trace also writes the small resolves (up to 512x512: a shadow map, a reflection,
    // a ripple map) as the GPU holds them, into its folder.
    // (NG2_TRACE_RESOLVE_MAX=<side>: bigger ones too, the scene's copies)
-@@ -8108,7 +8649,8 @@ void QueueResolveReadback(uint32_t address, const xenos::xe_gpu_texture_fetch_t&
+@@ -8108,7 +8716,8 @@ void QueueResolveReadback(uint32_t address, const xenos::xe_gpu_texture_fetch_t&
        RenderTextureCopyLocation::Subresource(dest.texture.get()));
    ResolveReadbackItem item;
    item.address = address, item.fetch = fetch, item.info = info;
@@ -1659,7 +1732,7 @@ index f9bcc24..c03775b 100644
    item.format = dest.format, item.buffer = r.buffer.get(), item.offset = offset;
    item.toGuest = toGuest;
    if (dump) {
-@@ -8194,9 +8736,9 @@ void ApplyResolveReadbacks(uint32_t frame) {
+@@ -8194,9 +8803,9 @@ void ApplyResolveReadbacks(uint32_t frame) {
        if (data && !item.dumpPath.empty()) {
          if (FILE* f = std::fopen(item.dumpPath.c_str(), "wb")) {
            uint32_t bytes = RenderFormatSize(item.format);
@@ -1671,7 +1744,7 @@ index f9bcc24..c03775b 100644
            }
            std::fclose(f);
          }
-@@ -8235,6 +8777,12 @@ void DestroyHostDevice() {
+@@ -8235,6 +8844,12 @@ void DestroyHostDevice() {
      }
    }
    g_presenter.Stop();  // (its presents use the swapchain and queue)
@@ -1684,7 +1757,7 @@ index f9bcc24..c03775b 100644
    StopPipelineWorkers();
    g_pipelines.clear();
    g_guestShaders.clear();
-@@ -8275,6 +8823,8 @@ void DestroyHostDevice() {
+@@ -8275,6 +8890,8 @@ void DestroyHostDevice() {
    g_lastResolve.clear();
    g_resolvedTextures.clear();
    g_resolvedMemory.clear();
@@ -1693,7 +1766,7 @@ index f9bcc24..c03775b 100644
    g_presentPipeline.reset();
    g_presentShader.reset();
    g_fullscreenShader.reset();
-@@ -8347,10 +8897,10 @@ void RunClear(uint32_t device, uint32_t rectCount, const int32_t (*rects)[4], ui
+@@ -8347,10 +8964,10 @@ void RunClear(uint32_t device, uint32_t rectCount, const int32_t (*rects)[4], ui
    // to clear.
    int32_t limitX = int32_t(target ? target->width : depth->width);
    int32_t limitY = int32_t(target ? target->height : depth->height);
@@ -1706,7 +1779,7 @@ index f9bcc24..c03775b 100644
    int32_t clip[4] = {0, 0, guestX, guestY};
    bool scissor = guest::Load32(device + kScissorEnable) != 0;
    if (scissor) {
-@@ -8368,10 +8918,12 @@ void RunClear(uint32_t device, uint32_t rectCount, const int32_t (*rects)[4], ui
+@@ -8368,10 +8985,12 @@ void RunClear(uint32_t device, uint32_t rectCount, const int32_t (*rects)[4], ui
    std::vector<RenderRect> clearRects;
    for (uint32_t i = 0; i < sourceCount; i++) {
      // Clamped in guest pixels first: huge rects would overflow when scaled.
@@ -1723,7 +1796,7 @@ index f9bcc24..c03775b 100644
      if (rect.right > rect.left && rect.bottom > rect.top) {
        clearRects.push_back(rect);
      }
-@@ -8469,13 +9021,16 @@ void RunResolve(uint32_t device, uint32_t flags, uint32_t sourceRect, uint32_t d
+@@ -8469,13 +9088,16 @@ void RunResolve(uint32_t device, uint32_t flags, uint32_t sourceRect, uint32_t d
        uint32_t dy = destPoint ? guest::Load32(destPoint + 4) : 0;
        // Guest pixels to the targets' host pixels.
        if (sourceRect) {
@@ -1745,7 +1818,7 @@ index f9bcc24..c03775b 100644
          x2 = std::min({x2, int32_t(target->width), x1 + int32_t(dest->width - dx)});
          y2 = std::min({y2, int32_t(target->height), y1 + int32_t(dest->height - dy)});
        } else {
-@@ -8571,6 +9126,31 @@ uint32_t NormalMapSlots(uint32_t container) {
+@@ -8571,6 +9193,31 @@ uint32_t NormalMapSlots(uint32_t container) {
    return slots;
  }
  
@@ -1777,7 +1850,7 @@ index f9bcc24..c03775b 100644
  void RunCreateShader(uint32_t object, uint32_t container, bool pixel) {
    std::lock_guard lock(g_mutex);
    if (!g_device || !object || !container) {
-@@ -8590,6 +9170,9 @@ void RunCreateShader(uint32_t object, uint32_t container, bool pixel) {
+@@ -8590,6 +9237,9 @@ void RunCreateShader(uint32_t object, uint32_t container, bool pixel) {
      shader->colorOutputs = guest::Load32(header + 28) & 0xF;
      shader->normalMapSlots = NormalMapSlots(container);
    } else {
@@ -1787,7 +1860,7 @@ index f9bcc24..c03775b 100644
      // Declared vertex elements (address, usage, usage index) in container order.
      uint32_t header = container + guest::Load32(container + 24);
      uint32_t base = guest::Load32(header + 24);
-@@ -8709,7 +9292,7 @@ void UpdateGammaTable(uint32_t device) {
+@@ -8709,7 +9359,7 @@ void UpdateGammaTable(uint32_t device) {
  // A new render_scale or antialiasing, between frames: the render targets are
  // made again at the new size and sample count (their contents start over).
  void ApplyRenderScale() {
@@ -1796,25 +1869,25 @@ index f9bcc24..c03775b 100644
    uint32_t samples = AntialiasingSetting();
    if (scale == g_resolutionScale && samples == g_antialiasing) {
      return;
-@@ -8732,7 +9315,7 @@ void ApplyRenderScale() {
+@@ -8732,7 +9382,7 @@ void ApplyRenderScale() {
    REXLOG_INFO("video: render scale {}, antialiasing {}", scale, samples);
  }
  
 -void RunSwap(uint32_t device, uint32_t frontBuffer) {
-+void RunSwap(uint32_t device, uint32_t frontBuffer, uint32_t menu) {
++void RunSwap(uint32_t device, uint32_t frontBuffer, uint32_t menu, VrGuestCadence guestTick) {
    std::lock_guard lock(g_mutex);
    if (!g_device) {
      return;
-@@ -8757,7 +9340,7 @@ void RunSwap(uint32_t device, uint32_t frontBuffer) {
+@@ -8757,7 +9407,7 @@ void RunSwap(uint32_t device, uint32_t frontBuffer) {
                    front ? "found" : "not resolved");
      }
    }
 -  Present(front);
-+  Present(front, menu);
++  Present(front, menu, guestTick);
    ApplyRenderScale();
    ReportProfile();
  }
-@@ -8808,6 +9391,7 @@ enum class Rec : uint32_t { kDraw, kInline, kClear, kResolve, kSwap };
+@@ -8808,6 +9458,7 @@ enum class Rec : uint32_t { kDraw, kInline, kClear, kResolve, kSwap };
  struct RecHeader {
    Rec type;
    uint32_t bytes;  // the whole record, this header and the delta included
@@ -1822,16 +1895,17 @@ index f9bcc24..c03775b 100644
  };
  struct DrawArgs {
    uint32_t primitive, start, count, indexed, startIndex;
-@@ -8829,7 +9413,7 @@ struct ResolveArgs {
+@@ -8829,7 +9480,8 @@ struct ResolveArgs {
    uint8_t rect[16], point[8], color[16], textureHeader[kTextureBytes];
  };
  struct SwapArgs {
 -  uint32_t frontBuffer;
 +  uint32_t frontBuffer, menu;
++  VrGuestCadence guestTick;
    uint8_t format[4];
    uint8_t gamma[kGammaBytes];
    uint8_t frontHeader[kTextureBytes];
-@@ -8909,7 +9493,7 @@ void Put(const T& value) {
+@@ -8909,7 +9561,7 @@ void Put(const T& value) {
  void BeginRecord(Rec type, uint32_t device) {
    auto& w = g_worker;
    w.record.clear();
@@ -1840,7 +1914,7 @@ index f9bcc24..c03775b 100644
    if (device != w.device) {
      w.device = device;
      std::memset(w.shadow, 0xA5, sizeof(w.shadow));  // all blocks sent again
-@@ -9129,6 +9713,8 @@ void Replay(const uint8_t* p) {
+@@ -9129,6 +9781,8 @@ void Replay(const uint8_t* p) {
    RecHeader h;
    std::memcpy(&h, p, sizeof(h));
    const RecHeader* header = &h;
@@ -1849,33 +1923,46 @@ index f9bcc24..c03775b 100644
    const uint8_t* at = p + sizeof(RecHeader);
    uint32_t count;
    std::memcpy(&count, at, 4);
-@@ -9212,7 +9798,7 @@ void Replay(const uint8_t* p) {
+@@ -9212,7 +9866,7 @@ void Replay(const uint8_t* p) {
        std::memcpy(mirror + kFrontFormat, a.format, sizeof(a.format));
        std::memcpy(mirror + kGamma, a.gamma, sizeof(a.gamma));
        std::memcpy(mirror + kMirrorTexture, a.frontHeader, sizeof(a.frontHeader));
 -      RunSwap(device, a.frontBuffer ? w.mirror + kMirrorTexture : 0);
-+      RunSwap(device, a.frontBuffer ? w.mirror + kMirrorTexture : 0, a.menu);
++      RunSwap(device, a.frontBuffer ? w.mirror + kMirrorTexture : 0, a.menu, a.guestTick);
        w.stagingHalf ^= 1;
        w.stagingUsed = 0;
        break;
-@@ -9341,17 +9927,19 @@ void OnResolve(uint32_t device, uint32_t flags, uint32_t sourceRect, uint32_t de
+@@ -9341,17 +9995,32 @@ void OnResolve(uint32_t device, uint32_t flags, uint32_t sourceRect, uint32_t de
  }
  
  void OnSwap(uint32_t device, uint32_t frontBuffer) {
-+  const uint32_t menu = vr::Requested() ? ng2::aspect::ConsumeMenuFrame() : 0;
++  uint32_t menu = vr::Requested() ? ng2::aspect::ConsumeMenuFrame() : 0;
    uint64_t swaps;
    {
      std::unique_lock lock(g_worker.producer);
++    const VrGuestCadence guestTick = vr::Requested() ? CaptureVrCadence() : VrGuestCadence{};
++    // Continue shares UI bucket 60 with the health bar. The prompt is state 2
++    // (extras.cpp); after confirmation the loader still composites the same
++    // screen over a changing number of perspective draws, until the guest
++    // restores its regular frame interval. Keep the plane fixed throughout.
++    constexpr uint32_t kGameOverState = 0x85366694;
++    static bool continuePanel = false;  // protected by the producer lock
++    if (guestTick.requestedVblanks != 2 || guestTick.scripted)
++      continuePanel = false;
++    else if (guest::Load32(kGameOverState) == 2)
++      continuePanel = true;
++    if (continuePanel) menu |= 8u;
      if (!Recording()) {
        lock.unlock();
 -      RunSwap(device, frontBuffer);
-+      RunSwap(device, frontBuffer, menu);
++      RunSwap(device, frontBuffer, menu, guestTick);
        return;
      }
      FlushInline();
      SwapArgs a{};
      a.frontBuffer = frontBuffer;
 +    a.menu = menu;
++    a.guestTick = guestTick;
      std::memcpy(a.format, guest::Virtual(device + kFrontFormat), sizeof(a.format));
      std::memcpy(a.gamma, guest::Virtual(device + kGamma), sizeof(a.gamma));
      if (frontBuffer) {

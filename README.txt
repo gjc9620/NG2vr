@@ -1,4 +1,8 @@
-﻿Ninja Gaiden II VR • Windows x64
+﻿OpenXR test build for ng2recomp v0.7.1 / Windows x64. 120 Hz target. Performance varies by scene and headset.
+Extract into an empty folder. Rename the extracted NG2-VR folder to NG2-VR-120, place it beside the stock ng2-avx2.exe, and start Play-VR.cmd inside that folder.
+For Discord parts, put all three parts in an empty folder, extract NG2-VR-Installer.zip there and run Join-VR.cmd. Use a new folder to keep your old saves separate.
+
+Ninja Gaiden II VR • Windows x64
 
 安装
 1. 需要支持 x86-64-v3（含 AVX2）的处理器。先运行现有重编译版，确认它能读取你的游戏和 World Title Update 3。
@@ -11,7 +15,7 @@
   render_scale = 1.0   使用 OpenXR 运行时给当前头显建议的每眼宽度和高度（默认）。
   render_scale = 0.5   将每眼宽和高各减半。例如建议 2400×2400 时使用 1200×1200，像素数为四分之一。
 可填 0.25 至 1.5 的小数，使用英文小数点。超过运行时或显卡尺寸上限时会使用允许的尺寸。
-Select / Back 打开的菜单和 Start 打开的暂停菜单共用同一 [VR] 段下的 menu_width_degrees。
+Start 和 Select / Back 打开的物品栏与暂停菜单共用 [VR] 段下的 menu_width_degrees。
 它表示整个菜单的水平张角，默认 48 度，
 范围 30 至 75 度。例如要缩小菜单，在 render_scale 下一行写 menu_width_degrees = 40，保存并重启。
 旧版 INI 只有 render_scale 时会自动使用 48 度。游戏会根据左右眼共同可见的范围进一步收窄面板。
@@ -50,7 +54,7 @@ and relaunch. To edit it before first launch, copy VR-settings.default.ini to VR
   render_scale = 1.0   Use the OpenXR runtime's recommended width and height for each eye (default).
   render_scale = 0.5   Halve both dimensions. A recommended 2400x2400 eye becomes 1200x1200.
 Use a decimal point and a value from 0.25 through 1.5. Runtime and GPU limits cap the result.
-menu_width_degrees controls the total horizontal angle of the Select/Back and Start/pause menus, from 30 to 75 degrees.
+menu_width_degrees controls the total horizontal angle of the inventory and pause menus, from 30 to 75 degrees.
 It defaults to 48, including when you upgrade an existing INI containing only render_scale.
 For a smaller menu, add menu_width_degrees = 40 below render_scale, then save and restart.
 The game may narrow the panel further to keep it visible in both eyes.
